@@ -102,7 +102,7 @@ def init_db():
             store_address TEXT DEFAULT ''
         )""")
         # Safe migrations for existing tables
-        for tbl in ("receivables", "payment_logs","setting"):
+        for tbl in ("receivables", "payment_logs",  "setting"):
             cur.execute(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS user_id INTEGER DEFAULT 1")
     else:
         cur.execute("""CREATE TABLE IF NOT EXISTS users (

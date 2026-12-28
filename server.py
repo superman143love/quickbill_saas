@@ -297,7 +297,7 @@ def register_submit(dukaan_name: str = Form(...), phone: str = Form(...), passwo
     new_uid = cur.fetchone()[0]
     cur.execute(
         f"INSERT INTO settings (user_id, wholesaler_name, upi_id, bank_name, account_number, ifsc_code, settlement_mode, gstin, store_address) VALUES ({ph}, {ph}, 'mydukaan@upi', 'HDFC Bank', '', '', 'INSTANT', '', '')",
-        (new_uid, dukaan_name.strip()),
+        (new_uid, new_uid, dukaan_name.strip()),
     )
     conn.commit()
     conn.close()

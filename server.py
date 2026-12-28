@@ -501,4 +501,155 @@ def dashboard(request: Request):
 @app.post("/update-settings")
 def update_settings(request: Request, wholesaler_name: str = Form(...), gstin: str = Form(""), store_address: str = Form(""), upi_id: str = Form(...), bank_name: str = Form(...), account_number: str = Form(""), ifsc_code: str = Form(""), settlement_mode: str = Form(...)):
     user = get_current_user(request)
-    if not user
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+    conn = DB.get_conn()
+    cur = conn.cursor()
+    ph = DB.ph()
+    cur.execute(
+        f"UPDATE settings SET wholesaler_name={ph}, gstin={ph}, store_address={ph}, upi_id={ph}, bank_name={ph}, account_number={ph}, ifsc_code={ph}, settlement_mode={ph} WHERE user_id={ph}",
+        (wholesaler_name.strip(), gstin.strip(), store_address.strip(), upi_id.strip(), bank_name.strip(), account_number.strip(), ifsc_code.strip(), settlement_mode.strip(), user["id"]),
+    )
+    conn.commit()
+    conn.close()
+    return RedirectResponse(url="/", status_code=303)
+
+
+@app.post("/add-single")
+def add_single_invoice(request: Request, customer_name: str = Form(...), phone: str = Form(...), invoice_no: str = Form(...), amount: float = Form(...), due_date: str = Form(...)):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+    conn = DB.get_conn()
+    cur = conn.cursor()
+    ph = DB.ph()
+    cur.execute(f"SELECT id FROM receivables WHERE invoice_no = {ph}", (invoice_no.strip(),))
+    if not cur.fetchone():
+        cur.execute(
+            f"INSERT INTO receivables (user_id, customer_name, phone, invoice_no, pending_amount, due_date) VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
+            (user["id"], customer_name.strip(), norm_phone(phone), invoice_no.strip(), float(amount), due_date.strip()),
+        )
+        conn.commit()
+    conn.close()
+    return RedirectResponse(url="/", status_code=303)
+
+
+@app.post("/upload-qr/{invoice_no}")
+async def upload_custom_qr(request: Request, invoice_no: str, qr_file: UploadFile = File(...)):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+    ext = os.path.splitext(qr_file.filename)[1]
+    name = f"qr_{invoice_no}_{int(datetime.now().timestamp())}{ext}"
+    contents = await qr_file.read()
+    with open(os.path.join(UPLOAD_DIR, name), "wb") as f:
+        f.write(contents)
+    conn = DB.get_conn()
+    cur = conn.cursor()
+    ph = DB.ph()
+    cur.execute(f"UPDATE receivables SET custom_qr_path = {ph} WHERE invoice_no = {ph} AND user_id = {ph}", (name, invoice_no, user["id"]))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(url="/", status_code=303)
+
+
+@app.post("/record-payment/{invoice_no}")
+def record_payment(request: Request, invoice_no: str, paid_amount: float = Form(...), payment_mode: str = Form("Cash")):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+    conn = DB.get_conn()
+    cur = conn.cursor()
+    ph = DB.ph()
+    cur.execute(f"SELECT customer_name, pending_amount FROM receivables WHERE invoice_no = {ph} AND user_id = {ph}", (invoice_no, user["id"]))
+    row = cur.fetchone()
+    if row:
+        c_name, due = row
+        due_val = float(due)
+        paid = min(float(paid_amount), due_val)
+        rem = max(0.0, due_val - paid)
+        now = datetime.now().strftime("%d %b %Y, %I:%M %p")
+        cur.execute(
+            f"INSERT INTO payment_logs (user_id, invoice_no, customer_name, amount_paid, remaining_balance, payment_mode, paid_at) VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
+            (user["id"], invoice_no, c_name, paid, rem, payment_mode, now),
+        )
+        if rem <= 0.01:
+            cur.execute(f"UPDATE receivables SET pending_amount = 0, status = 'PAID' WHERE invoice_no = {ph} AND user_id = {ph}", (invoice_no, user["id"]))
+        else:
+            cur.execute(f"UPDATE receivables SET pending_amount = {ph} WHERE invoice_no = {ph} AND user_id = {ph}", (rem, invoice_no, user["id"]))
+        conn.commit()
+    conn.close()
+    return RedirectResponse(url="/", status_code=303)
+
+
+@app.post("/upload")
+async def upload_excel(request: Request, file: UploadFile = File(...)):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+    contents = await file.read()
+    df = pd.read_excel(io.BytesIO(contents))
+    conn = DB.get_conn()
+    cur = conn.cursor()
+    ph = DB.ph()
+    for _, row in df.iterrows():
+        inv = str(row["Invoice_No"]).strip()
+        cur.execute(f"SELECT id FROM receivables WHERE invoice_no = {ph}", (inv,))
+        if not cur.fetchone():
+            cur.execute(
+                f"INSERT INTO receivables (user_id, customer_name, phone, invoice_no, pending_amount, due_date) VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
+                (user["id"], str(row["Customer_Name"]), norm_phone(row["Phone"]), inv, float(row["Amount"]), str(row["Due_Date"])),
+            )
+    conn.commit()
+    conn.close()
+    return HTMLResponse("<script>alert('Excel load ho gayi!'); window.location.href='/';</script>")
+
+
+@app.get("/pay/{invoice_no}")
+def show_payment_page(invoice_no: str):
+    conn = DB.get_conn()
+    cur = conn.cursor()
+    ph = DB.ph()
+    cur.execute(f"SELECT user_id, customer_name, pending_amount, due_date, status, custom_qr_path FROM receivables WHERE invoice_no = {ph}", (invoice_no,))
+    rec = cur.fetchone()
+    if not rec:
+        conn.close()
+        return HTMLResponse("<h3>Invoice nahi mila!</h3>", 404)
+    owner_id, name, amt, due, status, qr = rec
+    cur.execute(f"SELECT amount_paid, payment_mode, paid_at FROM payment_logs WHERE invoice_no = {ph} ORDER BY id DESC LIMIT 1", (invoice_no,))
+    last_log = cur.fetchone()
+    conn.close()
+
+    w_name, def_upi, b_name, acc_no, ifsc, sett_mode, gstin_no, address = get_settings(owner_id)
+    amt_val = float(amt)
+    pay_amt_str = f"{amt_val:,.2f}"
+
+    if status == "PAID" or amt_val <= 0.01:
+        cleared_amt = f"{float(last_log[0]):,.2f}" if last_log else "0.00"
+        pay_mode = last_log[1] if last_log else "Cash"
+        pay_time = last_log[2] if last_log else datetime.now().strftime("%d %b %Y, %I:%M %p")
+        receipt_title = "TAX INVOICE RECEIPT" if gstin_no else "PAYMENT CHUKTA PARCHI"
+        gst_row = f'<div style="font-size:12px;color:#475569;">GSTIN: <b>{gstin_no}</b></div>' if gstin_no else ""
+        addr_row = f'<div style="font-size:12px;color:#64748b;margin-top:2px;">{address}</div>' if address else ""
+        out = f"""<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Parchi - #{invoice_no}</title>
+        <style>body{{font-family:sans-serif;background:#f1f5f9;margin:0;padding:20px;display:flex;justify-content:center;align-items:center;min-height:90vh;}}.card{{background:white;width:100%;max-width:380px;padding:22px;border-radius:12px;box-shadow:0 4px 15px rgba(0,0,0,0.08);border:1px solid #e2e8f0;}}.badge{{background:#dcfce7;color:#15803d;padding:4px 10px;border-radius:15px;font-size:11px;font-weight:bold;display:inline-block;}}.hr{{border-top:1px dashed #cbd5e1;margin:12px 0;}}.row{{display:flex;justify-content:space-between;margin:5px 0;font-size:13px;color:#334155;}}.btn{{background:#2563eb;color:white;border:none;padding:12px;width:100%;border-radius:8px;font-weight:bold;cursor:pointer;font-size:13px;margin-top:15px;}}@media print{{body{{background:white;padding:0;}}.card{{box-shadow:none;border:1px solid #000;max-width:100%;}}.no-print{{display:none;}}}}</style></head>
+        <body><div class="card"><div style="text-align:center;"><div style="font-size:19px;font-weight:bold;color:#0f172a;">{w_name}</div>{addr_row}{gst_row}<div style="margin-top:6px;"><span class="badge">✓ {receipt_title}</span></div></div>
+        <div class="hr"></div><div class="row"><span>Bill No:</span><b>#{invoice_no}</b></div><div class="row"><span>Customer:</span><b>{name}</b></div><div class="row"><span>Chukta Date:</span><span>{pay_time}</span></div><div class="row"><span>Payment Mode:</span><b>{pay_mode}</b></div>
+        <div class="hr"></div><div style="background:#f8fafc;padding:10px;border-radius:6px;border:1px solid #e2e8f0;"><div class="row" style="margin:0;"><span style="font-weight:bold;">Total Cleared:</span><span style="font-weight:bold;color:#16a34a;font-size:17px;">Rs {cleared_amt}</span></div></div>
+        <button onclick="window.print()" class="btn no-print">Download / Print Parchi</button></div></body></html>"""
+        return HTMLResponse(out)
+
+    gst_in_bank = f"<div>GSTIN: <b>{gstin_no}</b></div>" if gstin_no else ""
+    if qr and os.path.exists(os.path.join(UPLOAD_DIR, qr)):
+        body_content = f'<img src="/qr-img/{qr}" width="230" style="margin:10px auto;border-radius:8px;display:block;"><p style="font-size:12px;color:#475569;">Scan with PhonePe, GPay ya Paytm</p>'
+    else:
+        upi = f"upi://pay?pa={def_upi}&pn={urllib.parse.quote(str(w_name))}&am={amt_val}&cu=INR&tn=Invoice_{invoice_no}"
+        qr_api = f"https://api.qrserver.com/v1/create-qr-code/?size=220x220&data={urllib.parse.quote(upi)}"
+        body_content = f'<img src="{qr_api}" width="200" style="margin:10px auto;border-radius:8px;display:block;"><a href="{upi}" style="display:block;background:#2563eb;color:white;text-decoration:none;padding:10px;border-radius:8px;font-weight:bold;margin:10px 0;">Pay via UPI App</a><div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;padding:10px;text-align:left;font-size:12px;margin-top:12px;"><div><b>Direct Bank Transfer</b></div><div>Bank: <b>{b_name}</b></div><div>A/C: <b>{acc_no}</b></div><div>IFSC: <b>{ifsc}</b></div>{gst_in_bank}</div>'
+
+    return HTMLResponse(f"""<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Pay - {invoice_no}</title></head>
+    <body style="font-family:sans-serif;background:#f3f4f6;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:15px;">
+    <div style="background:white;padding:25px;border-radius:12px;text-align:center;max-width:360px;width:100%;box-shadow:0 2px 10px rgba(0,0,0,0.1);">
+    <h2 style="margin:0;">{w_name}</h2><p style="color:#64748b;margin:4px 0 12px 0;">Billed to: <b>{name}</b></p>
+    <div style="font-size:28px;font-weight:bold;color:#16a34a;margin-bottom:8px;">Rs {pay_amt_str}</div>
+    <p style="font-size:13px;color:#475569;margin-bottom:12px;">Bill No: {invoice_no} | Due: {due}</p>{body_content}</div></body></html>""")

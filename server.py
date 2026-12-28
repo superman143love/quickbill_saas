@@ -1,126 +1,411 @@
-import io, os, sqlite3, urllib.parse
+import hashlib, hmac, io, os, sqlite3, urllib.parse
 from datetime import date, datetime
 import pandas as pd
-from fastapi import FastAPI, File, Form, UploadFile
-from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse
+from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
 DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
 if DATABASE_URL:
     import psycopg2
-    from psycopg2.extras import RealDictCursor
+
+SECRET_KEY = os.environ.get("SECRET_KEY", "quickbill_secret_2026_secure_key")
+ADMIN_PHONE = "918801105491"
+ADMIN_PASS = "admin123"
 
 app = FastAPI()
 UPLOAD_DIR = "uploaded_qrs"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
+
+def hash_pw(pw: str) -> str:
+    return hashlib.sha256((pw + SECRET_KEY).encode()).hexdigest()
+
+
+def sign_token(user_id: int) -> str:
+    sig = hmac.new(SECRET_KEY.encode(), str(user_id).encode(), hashlib.sha256).hexdigest()
+    return f"{user_id}.{sig}"
+
+
+def verify_token(token: str):
+    if not token or "." not in token:
+        return None
+    try:
+        uid_str, sig = token.split(".", 1)
+        expected = hmac.new(SECRET_KEY.encode(), uid_str.encode(), hashlib.sha256).hexdigest()
+        if hmac.compare_digest(sig, expected):
+            return int(uid_str)
+    except Exception:
+        return None
+    return None
+
+
+def norm_phone(p: str) -> str:
+    clean = "".join(c for c in str(p) if c.isdigit())
+    if len(clean) == 10:
+        return "91" + clean
+    return clean
+
+
 class DB:
     @staticmethod
     def get_conn():
         if DATABASE_URL:
-            # Handle Render postgres:// vs postgresql://
             url = DATABASE_URL
             if url.startswith("postgres://"):
                 url = url.replace("postgres://", "postgresql://", 1)
             return psycopg2.connect(url)
         return sqlite3.connect("udhaar_system.db")
 
+    @staticmethod
+    def ph():
+        return "%s" if DATABASE_URL else "?"
+
+
 def init_db():
     conn = DB.get_conn()
     cur = conn.cursor()
+    ph = DB.ph()
+
     if DATABASE_URL:
+        cur.execute("""CREATE TABLE IF NOT EXISTS users (
+            id SERIAL PRIMARY KEY,
+            phone TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            dukaan_name TEXT DEFAULT 'My Dukaan',
+            role TEXT DEFAULT 'USER',
+            is_active INTEGER DEFAULT 1,
+            created_at TEXT,
+            last_login TEXT
+        )""")
         cur.execute("""CREATE TABLE IF NOT EXISTS receivables (
             id SERIAL PRIMARY KEY,
+            user_id INTEGER DEFAULT 1,
             customer_name TEXT, phone TEXT, invoice_no TEXT UNIQUE,
             pending_amount NUMERIC(12,2), due_date TEXT, status TEXT DEFAULT 'PENDING',
             custom_qr_path TEXT DEFAULT ''
         )""")
         cur.execute("""CREATE TABLE IF NOT EXISTS payment_logs (
             id SERIAL PRIMARY KEY,
+            user_id INTEGER DEFAULT 1,
             invoice_no TEXT, customer_name TEXT, amount_paid NUMERIC(12,2),
             remaining_balance NUMERIC(12,2), payment_mode TEXT, paid_at TEXT
         )""")
         cur.execute("""CREATE TABLE IF NOT EXISTS settings (
-            id INTEGER PRIMARY KEY,
-            wholesaler_name TEXT DEFAULT 'Apex Wholesale Distributors',
-            upi_id TEXT DEFAULT 'apexdistributors@upi',
+            user_id INTEGER PRIMARY KEY,
+            wholesaler_name TEXT DEFAULT 'My Dukaan',
+            upi_id TEXT DEFAULT 'mydukaan@upi',
             bank_name TEXT DEFAULT 'HDFC Bank',
-            account_number TEXT DEFAULT '5010045892145',
-            ifsc_code TEXT DEFAULT 'HDFC0000123',
+            account_number TEXT DEFAULT '',
+            ifsc_code TEXT DEFAULT '',
             settlement_mode TEXT DEFAULT 'INSTANT',
             gstin TEXT DEFAULT '',
             store_address TEXT DEFAULT ''
         )""")
-        cur.execute("SELECT COUNT(*) FROM settings")
-        if cur.fetchone()[0] == 0:
-            cur.execute("INSERT INTO settings (id, wholesaler_name, upi_id, bank_name, account_number, ifsc_code, settlement_mode, gstin, store_address) VALUES (1, 'Apex Wholesale Distributors', 'apexdistributors@upi', 'HDFC Bank', '5010045892145', 'HDFC0000123', 'INSTANT', '', '')")
+        # Safe migrations for existing tables
+        for tbl in ("receivables", "payment_logs"):
+            cur.execute(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS user_id INTEGER DEFAULT 1")
     else:
+        cur.execute("""CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            phone TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            dukaan_name TEXT DEFAULT 'My Dukaan',
+            role TEXT DEFAULT 'USER',
+            is_active INTEGER DEFAULT 1,
+            created_at TEXT,
+            last_login TEXT
+        )""")
         cur.execute("""CREATE TABLE IF NOT EXISTS receivables (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER DEFAULT 1,
             customer_name TEXT, phone TEXT, invoice_no TEXT UNIQUE,
             pending_amount REAL, due_date TEXT, status TEXT DEFAULT 'PENDING',
             custom_qr_path TEXT DEFAULT ''
         )""")
         cur.execute("""CREATE TABLE IF NOT EXISTS payment_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER DEFAULT 1,
             invoice_no TEXT, customer_name TEXT, amount_paid REAL,
             remaining_balance REAL, payment_mode TEXT, paid_at TEXT
         )""")
         cur.execute("""CREATE TABLE IF NOT EXISTS settings (
-            id INTEGER PRIMARY KEY,
-            wholesaler_name TEXT DEFAULT 'Apex Wholesale Distributors',
-            upi_id TEXT DEFAULT 'apexdistributors@upi',
+            user_id INTEGER PRIMARY KEY,
+            wholesaler_name TEXT DEFAULT 'My Dukaan',
+            upi_id TEXT DEFAULT 'mydukaan@upi',
             bank_name TEXT DEFAULT 'HDFC Bank',
-            account_number TEXT DEFAULT '5010045892145',
-            ifsc_code TEXT DEFAULT 'HDFC0000123',
+            account_number TEXT DEFAULT '',
+            ifsc_code TEXT DEFAULT '',
             settlement_mode TEXT DEFAULT 'INSTANT',
             gstin TEXT DEFAULT '',
             store_address TEXT DEFAULT ''
         )""")
-        cur.execute("SELECT COUNT(*) FROM settings")
-        if cur.fetchone()[0] == 0:
-            cur.execute("INSERT INTO settings (id, wholesaler_name, upi_id, bank_name, account_number, ifsc_code, settlement_mode, gstin, store_address) VALUES (1, 'Apex Wholesale Distributors', 'apexdistributors@upi', 'HDFC Bank', '5010045892145', 'HDFC0000123', 'INSTANT', '', '')")
+
+    # Create default admin user if not exists
+    now_str = datetime.now().strftime("%d %b %Y, %I:%M %p")
+    cur.execute(f"SELECT id FROM users WHERE phone = {ph}", (ADMIN_PHONE,))
+    row = cur.fetchone()
+    if not row:
+        cur.execute(
+            f"INSERT INTO users (phone, password_hash, dukaan_name, role, is_active, created_at, last_login) VALUES ({ph}, {ph}, {ph}, 'ADMIN', 1, {ph}, {ph})",
+            (ADMIN_PHONE, hash_pw(ADMIN_PASS), "Apex Wholesale Distributors", now_str, now_str),
+        )
+        cur.execute(f"SELECT id FROM users WHERE phone = {ph}", (ADMIN_PHONE,))
+        admin_id = cur.fetchone()[0]
+    else:
+        admin_id = row[0]
+
+    cur.execute(f"SELECT user_id FROM settings WHERE user_id = {ph}", (admin_id,))
+    if not cur.fetchone():
+        cur.execute(
+            f"INSERT INTO settings (user_id, wholesaler_name, upi_id, bank_name, account_number, ifsc_code, settlement_mode, gstin, store_address) VALUES ({ph}, 'Apex Wholesale Distributors', 'apexdistributors@upi', 'HDFC Bank', '5010045892145', 'HDFC0000123', 'INSTANT', '', '')",
+            (admin_id,),
+        )
     conn.commit()
     conn.close()
 
+
 init_db()
 
-def get_settings():
+
+def get_current_user(request: Request):
+    uid = verify_token(request.cookies.get("qb_session", ""))
+    if not uid:
+        return None
     conn = DB.get_conn()
     cur = conn.cursor()
-    cur.execute("SELECT wholesaler_name, upi_id, COALESCE(bank_name, 'HDFC Bank'), COALESCE(account_number, '5010045892145'), COALESCE(ifsc_code, 'HDFC0000123'), COALESCE(settlement_mode, 'INSTANT'), COALESCE(gstin, ''), COALESCE(store_address, '') FROM settings WHERE id = 1")
+    ph = DB.ph()
+    cur.execute(f"SELECT id, phone, dukaan_name, role, is_active FROM users WHERE id = {ph}", (uid,))
     row = cur.fetchone()
     conn.close()
-    return row if row else ("Apex Wholesale Distributors", "apexdistributors@upi", "HDFC Bank", "5010045892145", "HDFC0000123", "INSTANT", "", "")
+    if not row or row[4] != 1:
+        return None
+    return {"id": row[0], "phone": row[1], "dukaan_name": row[2], "role": row[3]}
+
+
+def get_settings(user_id: int):
+    conn = DB.get_conn()
+    cur = conn.cursor()
+    ph = DB.ph()
+    cur.execute(
+        f"SELECT wholesaler_name, upi_id, COALESCE(bank_name, 'HDFC Bank'), COALESCE(account_number, ''), COALESCE(ifsc_code, ''), COALESCE(settlement_mode, 'INSTANT'), COALESCE(gstin, ''), COALESCE(store_address, '') FROM settings WHERE user_id = {ph}",
+        (user_id,),
+    )
+    row = cur.fetchone()
+    conn.close()
+    return row if row else ("My Dukaan", "mydukaan@upi", "HDFC Bank", "", "", "INSTANT", "", "")
+
 
 @app.get("/qr-img/{filename}")
 def get_qr_image(filename: str):
     p = os.path.join(UPLOAD_DIR, filename)
     return FileResponse(p) if os.path.exists(p) else HTMLResponse("Not found", 404)
 
-@app.get("/", response_class=HTMLResponse)
-def dashboard():
-    w_name, def_upi, b_name, acc_no, ifsc, sett_mode, gstin_no, address = get_settings()
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page(error: str = ""):
+    err_html = f'<div style="background:#fee2e2;color:#991b1b;padding:10px;border-radius:6px;font-size:13px;margin-bottom:12px;">{error}</div>' if error else ""
+    return f"""<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>QuickBill - Login</title>
+    <style>body{{font-family:sans-serif;background:#0f172a;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:15px;}}
+    .card{{background:white;padding:28px;border-radius:12px;width:100%;max-width:380px;box-shadow:0 10px 25px rgba(0,0,0,0.3);}}
+    .inp{{width:100%;padding:10px;margin:6px 0 14px 0;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box;font-size:14px;}}
+    .btn{{width:100%;background:#2563eb;color:white;border:none;padding:12px;border-radius:6px;font-weight:bold;font-size:15px;cursor:pointer;}}</style></head>
+    <body><div class="card">
+        <h2 style="margin:0;color:#0f172a;text-align:center;">QuickBill Cloud SaaS</h2>
+        <p style="text-align:center;color:#64748b;font-size:13px;margin:4px 0 18px 0;">Apne mobile number aur password se login karein</p>
+        {err_html}
+        <form action="/login" method="post">
+            <label style="font-size:12px;font-weight:bold;color:#334155;">Mobile Number</label>
+            <input type="text" name="phone" placeholder="e.g. 9876543210" required class="inp">
+            <label style="font-size:12px;font-weight:bold;color:#334155;">Password</label>
+            <input type="password" name="password" placeholder="Apna password dalein" required class="inp">
+            <button type="submit" class="btn">Login Karein</button>
+        </form>
+        <div style="text-align:center;margin-top:16px;font-size:13px;color:#475569;">
+            Nayi dukaan hai? <a href="/register" style="color:#2563eb;font-weight:bold;text-decoration:none;">Register Karein</a>
+        </div>
+    </div></body></html>"""
+
+
+@app.post("/login")
+def login_submit(phone: str = Form(...), password: str = Form(...)):
+    p = norm_phone(phone)
     conn = DB.get_conn()
     cur = conn.cursor()
-    cur.execute("SELECT COUNT(*), COALESCE(SUM(pending_amount), 0) FROM receivables WHERE status = 'PENDING'")
+    ph = DB.ph()
+    cur.execute(f"SELECT id, password_hash, is_active FROM users WHERE phone = {ph}", (p,))
+    row = cur.fetchone()
+    if not row or row[1] != hash_pw(password):
+        conn.close()
+        return RedirectResponse(url="/login?error=Galat+mobile+number+ya+password!", status_code=303)
+    if row[2] != 1:
+        conn.close()
+        return RedirectResponse(url="/login?error=Aapka+account+blocked+hai.+Admin+se+sampark+karein.", status_code=303)
+    now_str = datetime.now().strftime("%d %b %Y, %I:%M %p")
+    cur.execute(f"UPDATE users SET last_login = {ph} WHERE id = {ph}", (now_str, row[0]))
+    conn.commit()
+    conn.close()
+    resp = RedirectResponse(url="/", status_code=303)
+    resp.set_cookie("qb_session", sign_token(row[0]), httponly=True, max_age=60 * 60 * 24 * 30)
+    return resp
+
+
+@app.get("/register", response_class=HTMLResponse)
+def register_page(error: str = ""):
+    err_html = f'<div style="background:#fee2e2;color:#991b1b;padding:10px;border-radius:6px;font-size:13px;margin-bottom:12px;">{error}</div>' if error else ""
+    return f"""<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>QuickBill - Register Dukaan</title>
+    <style>body{{font-family:sans-serif;background:#0f172a;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:15px;}}
+    .card{{background:white;padding:28px;border-radius:12px;width:100%;max-width:380px;box-shadow:0 10px 25px rgba(0,0,0,0.3);}}
+    .inp{{width:100%;padding:10px;margin:6px 0 14px 0;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box;font-size:14px;}}
+    .btn{{width:100%;background:#16a34a;color:white;border:none;padding:12px;border-radius:6px;font-weight:bold;font-size:15px;cursor:pointer;}}</style></head>
+    <body><div class="card">
+        <h2 style="margin:0;color:#0f172a;text-align:center;">Nayi Dukaan Register Karein</h2>
+        <p style="text-align:center;color:#64748b;font-size:13px;margin:4px 0 18px 0;">Apna alag QuickBill account banayein</p>
+        {err_html}
+        <form action="/register" method="post">
+            <label style="font-size:12px;font-weight:bold;color:#334155;">Dukaan / Firm Ka Naam</label>
+            <input type="text" name="dukaan_name" placeholder="e.g. Sharma Traders" required class="inp">
+            <label style="font-size:12px;font-weight:bold;color:#334155;">Mobile Number (WhatsApp)</label>
+            <input type="text" name="phone" placeholder="e.g. 9876543210" required class="inp">
+            <label style="font-size:12px;font-weight:bold;color:#334155;">Password Set Karein</label>
+            <input type="password" name="password" placeholder="Kam se kam 4 letters" minlength="4" required class="inp">
+            <button type="submit" class="btn">Account Banayein</button>
+        </form>
+        <div style="text-align:center;margin-top:16px;font-size:13px;color:#475569;">
+            Pehle se account hai? <a href="/login" style="color:#2563eb;font-weight:bold;text-decoration:none;">Login Karein</a>
+        </div>
+    </div></body></html>"""
+
+
+@app.post("/register")
+def register_submit(dukaan_name: str = Form(...), phone: str = Form(...), password: str = Form(...)):
+    p = norm_phone(phone)
+    if len(p) < 10:
+        return RedirectResponse(url="/register?error=Sahi+mobile+number+dalein!", status_code=303)
+    conn = DB.get_conn()
+    cur = conn.cursor()
+    ph = DB.ph()
+    cur.execute(f"SELECT id FROM users WHERE phone = {ph}", (p,))
+    if cur.fetchone():
+        conn.close()
+        return RedirectResponse(url="/register?error=Yeh+mobile+number+pehle+se+registered+hai!", status_code=303)
+    now_str = datetime.now().strftime("%d %b %Y, %I:%M %p")
+    cur.execute(
+        f"INSERT INTO users (phone, password_hash, dukaan_name, role, is_active, created_at, last_login) VALUES ({ph}, {ph}, {ph}, 'USER', 1, {ph}, {ph})",
+        (p, hash_pw(password), dukaan_name.strip(), now_str, now_str),
+    )
+    cur.execute(f"SELECT id FROM users WHERE phone = {ph}", (p,))
+    new_uid = cur.fetchone()[0]
+    cur.execute(
+        f"INSERT INTO settings (user_id, wholesaler_name, upi_id, bank_name, account_number, ifsc_code, settlement_mode, gstin, store_address) VALUES ({ph}, {ph}, 'mydukaan@upi', 'HDFC Bank', '', '', 'INSTANT', '', '')",
+        (new_uid, dukaan_name.strip()),
+    )
+    conn.commit()
+    conn.close()
+    resp = RedirectResponse(url="/", status_code=303)
+    resp.set_cookie("qb_session", sign_token(new_uid), httponly=True, max_age=60 * 60 * 24 * 30)
+    return resp
+
+
+@app.get("/logout")
+def logout():
+    resp = RedirectResponse(url="/login", status_code=303)
+    resp.delete_cookie("qb_session")
+    return resp
+
+
+@app.get("/admin", response_class=HTMLResponse)
+def admin_panel(request: Request):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+    if user["role"] != "ADMIN":
+        return HTMLResponse("<h3>Sirf Admin is page ko dekh sakta hai.</h3><a href='/'>Wapas jayein</a>", 403)
+
+    conn = DB.get_conn()
+    cur = conn.cursor()
+    cur.execute("""SELECT u.id, u.phone, u.dukaan_name, u.role, u.is_active, u.last_login,
+                          (SELECT COUNT(*) FROM receivables r WHERE r.user_id = u.id) as bill_cnt
+                   FROM users u ORDER BY u.id DESC""")
+    users_list = cur.fetchall()
+    conn.close()
+
+    rows_html = ""
+    for uid, phone, d_name, role, is_active, last_login, bill_cnt in users_list:
+        status_badge = '<span style="background:#dcfce7;color:#166534;padding:3px 8px;border-radius:10px;font-size:11px;font-weight:bold;">Active</span>' if is_active == 1 else '<span style="background:#fee2e2;color:#991b1b;padding:3px 8px;border-radius:10px;font-size:11px;font-weight:bold;">Blocked</span>'
+        toggle_btn = ""
+        if role != "ADMIN":
+            btn_text = "Block" if is_active == 1 else "Unblock"
+            btn_col = "#dc2626" if is_active == 1 else "#16a34a"
+            toggle_btn = f'<form action="/admin/toggle-user/{uid}" method="post" style="display:inline;"><button type="submit" style="background:{btn_col};color:white;border:none;padding:5px 10px;border-radius:5px;font-size:11px;cursor:pointer;font-weight:bold;">{btn_text}</button></form>'
+        rows_html += f"""<tr>
+            <td style="padding:10px;border-bottom:1px solid #e2e8f0;"><b>{d_name}</b><br><small style="color:#64748b;">ID: {uid} ({role})</small></td>
+            <td style="padding:10px;border-bottom:1px solid #e2e8f0;">{phone}</td>
+            <td style="padding:10px;border-bottom:1px solid #e2e8f0;font-weight:bold;">{bill_cnt}</td>
+            <td style="padding:10px;border-bottom:1px solid #e2e8f0;font-size:12px;">{last_login or '-'}</td>
+            <td style="padding:10px;border-bottom:1px solid #e2e8f0;">{status_badge}</td>
+            <td style="padding:10px;border-bottom:1px solid #e2e8f0;">{toggle_btn}</td>
+        </tr>"""
+
+    return f"""<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>QuickBill Admin Panel</title>
+    <style>body{{font-family:sans-serif;background:#f8fafc;padding:20px;margin:0;display:flex;justify-content:center;}}.c{{max-width:980px;width:100%;}}.box{{background:white;padding:18px;border-radius:10px;box-shadow:0 1px 4px rgba(0,0,0,0.06);margin-bottom:18px;}}table{{width:100%;border-collapse:collapse;font-size:13px;text-align:left;}}th{{background:#f1f5f9;padding:8px;color:#475569;}}</style></head>
+    <body><div class="c">
+        <div class="box" style="background:#0f172a;color:white;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+            <div><h2 style="margin:0;color:#38bdf8;">QuickBill Admin Control</h2><small style="color:#94a3b8;">Total Registered Dukaandar: <b>{len(users_list)}</b></small></div>
+            <a href="/" style="background:#2563eb;color:white;text-decoration:none;padding:8px 14px;border-radius:6px;font-weight:bold;font-size:13px;">← Dashboard</a>
+        </div>
+        <div class="box" style="overflow-x:auto;">
+            <table><thead><tr><th>Dukaan</th><th>Mobile</th><th>Total Bills</th><th>Last Login</th><th>Status</th><th>Action</th></tr></thead>
+            <tbody>{rows_html}</tbody></table>
+        </div>
+    </div></body></html>"""
+
+
+@app.post("/admin/toggle-user/{uid}")
+def toggle_user(uid: int, request: Request):
+    user = get_current_user(request)
+    if not user or user["role"] != "ADMIN":
+        return RedirectResponse(url="/login", status_code=303)
+    conn = DB.get_conn()
+    cur = conn.cursor()
+    ph = DB.ph()
+    cur.execute(f"SELECT is_active, role FROM users WHERE id = {ph}", (uid,))
+    row = cur.fetchone()
+    if row and row[1] != "ADMIN":
+        new_val = 0 if row[0] == 1 else 1
+        cur.execute(f"UPDATE users SET is_active = {ph} WHERE id = {ph}", (new_val, uid))
+        conn.commit()
+    conn.close()
+    return RedirectResponse(url="/admin", status_code=303)
+
+
+@app.get("/", response_class=HTMLResponse)
+def dashboard(request: Request):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+
+    uid = user["id"]
+    w_name, def_upi, b_name, acc_no, ifsc, sett_mode, gstin_no, address = get_settings(uid)
+    conn = DB.get_conn()
+    cur = conn.cursor()
+    ph = DB.ph()
+    cur.execute(f"SELECT COUNT(*), COALESCE(SUM(pending_amount), 0) FROM receivables WHERE status = 'PENDING' AND user_id = {ph}", (uid,))
     total_bills, total_amount = cur.fetchone()
     today_val = str(date.today())
-    
-    ph = "%s" if DATABASE_URL else "?"
-    cur.execute(f"SELECT COUNT(*) FROM receivables WHERE status = 'PENDING' AND due_date <= {ph}", (today_val,))
+
+    cur.execute(f"SELECT COUNT(*) FROM receivables WHERE status = 'PENDING' AND due_date <= {ph} AND user_id = {ph}", (today_val, uid))
     due_today = cur.fetchone()[0]
 
-    cur.execute("SELECT customer_name, phone, invoice_no, pending_amount, due_date, custom_qr_path FROM receivables WHERE status = 'PENDING' ORDER BY due_date ASC")
+    cur.execute(f"SELECT customer_name, phone, invoice_no, pending_amount, due_date, custom_qr_path FROM receivables WHERE status = 'PENDING' AND user_id = {ph} ORDER BY due_date ASC", (uid,))
     pending = cur.fetchall()
 
-    cur.execute("SELECT l.customer_name, l.invoice_no, l.amount_paid, l.remaining_balance, l.payment_mode, l.paid_at, COALESCE(r.phone, '') FROM payment_logs l LEFT JOIN receivables r ON l.invoice_no = r.invoice_no ORDER BY l.id DESC LIMIT 20")
+    cur.execute(f"SELECT l.customer_name, l.invoice_no, l.amount_paid, l.remaining_balance, l.payment_mode, l.paid_at, COALESCE(r.phone, '') FROM payment_logs l LEFT JOIN receivables r ON l.invoice_no = r.invoice_no WHERE l.user_id = {ph} ORDER BY l.id DESC LIMIT 20", (uid,))
     logs = cur.fetchall()
     conn.close()
 
     p_rows = ""
     for name, phone, inv, amt, due, qr in pending:
-        clean_p = str(phone).replace("+", "").strip()
-        if not clean_p.startswith("91") and len(clean_p) == 10: clean_p = "91" + clean_p
+        clean_p = norm_phone(phone)
         pay_url = "https://quickbill-saas.onrender.com/pay/" + str(inv)
         amt_str = f"{float(amt):,.2f}"
         msg = f"Namaste {name},\n{w_name} bill #{inv} (Rs {amt_str}) pending hai. Due: {due}.\nPay: {pay_url}"
@@ -152,11 +437,9 @@ def dashboard():
         bg = "#fef08a" if float(rem) > 0 else "#dcfce7"
         paid_str = f"{float(p_amt):,.2f}"
         parchi_url = f"/pay/{inv}"
-        
         wa_btn = ""
         if r_phone:
-            clean_c_phone = str(r_phone).replace("+", "").strip()
-            if not clean_c_phone.startswith("91") and len(clean_c_phone) == 10: clean_c_phone = "91" + clean_c_phone
+            clean_c_phone = norm_phone(r_phone)
             receipt_full_url = f"https://quickbill-saas.onrender.com/pay/{inv}"
             rcpt_msg = f"Namaste {c_name},\nAapka payment Rs {paid_str} chukta prapt hua (#{inv}).\nParchi download karein: {receipt_full_url}"
             wa_rcpt = "https://wa.me/" + str(clean_c_phone) + "?text=" + urllib.parse.quote(rcpt_msg)
@@ -169,13 +452,14 @@ def dashboard():
             <td style="padding:8px;border-bottom:1px solid #e2e8f0;"><span style="background:{bg};color:{col};padding:2px 8px;border-radius:10px;font-size:11px;font-weight:bold;">{badge} via {mode}</span></td>
             <td style="padding:8px;border-bottom:1px solid #e2e8f0;font-size:12px;color:#64748b;">{p_time}</td>
             <td style="padding:8px;border-bottom:1px solid #e2e8f0;">
-                <a href="{parchi_url}" target="_blank" style="background:#2563eb;color:white;padding:4px 8px;border-radius:4px;text-decoration:none;font-size:11px;font-weight:bold;">📄 Print Parchi</a>
+                <a href="{parchi_url}" target="_blank" style="background:#2563eb;color:white;padding:4px 8px;border-radius:4px;text-decoration:none;font-size:11px;font-weight:bold;">Print Parchi</a>
                 {wa_btn}
             </td>
         </tr>"""
 
     sett_text = "Direct Bank (Instant)" if sett_mode == "INSTANT" else "Shaam Ka Payout (8:00 PM)"
-    db_badge = '<span style="background:#dbeafe;color:#1e40af;padding:2px 8px;border-radius:12px;font-size:11px;font-weight:bold;">☁️ Cloud PostgreSQL (Permanent)</span>' if DATABASE_URL else '<span style="background:#fef3c7;color:#92400e;padding:2px 8px;border-radius:12px;font-size:11px;">⚠️ Local SQLite</span>'
+    db_badge = '<span style="background:#dbeafe;color:#1e40af;padding:2px 8px;border-radius:12px;font-size:11px;font-weight:bold;">Cloud PostgreSQL</span>' if DATABASE_URL else '<span style="background:#fef3c7;color:#92400e;padding:2px 8px;border-radius:12px;font-size:11px;">Local SQLite</span>'
+    admin_btn = '<a href="/admin" style="background:#f59e0b;color:#0f172a;text-decoration:none;padding:9px 14px;border-radius:6px;font-weight:bold;font-size:13px;">Admin Panel</a>' if user["role"] == "ADMIN" else ""
     sel_inst = "selected" if sett_mode == "INSTANT" else ""
     sel_eve = "selected" if sett_mode == "EVENING" else ""
     p_body = p_rows if p_rows else '<tr><td colspan="5" style="padding:12px;text-align:center;color:#94a3b8;">Sabhi clear hain!</td></tr>'
@@ -186,8 +470,8 @@ def dashboard():
     out += '<style>body{font-family:sans-serif;background:#f8fafc;padding:20px;margin:0;display:flex;justify-content:center;}.c{max-width:980px;width:100%;}.grid{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin:15px 0;}.box{background:white;padding:18px;border-radius:10px;box-shadow:0 1px 4px rgba(0,0,0,0.06);margin-bottom:18px;}table{width:100%;border-collapse:collapse;font-size:13px;text-align:left;}th{background:#f1f5f9;padding:8px;color:#475569;}.modal{display:none;position:fixed;z-index:99;left:0;top:0;width:100%;height:100%;background:rgba(0,0,0,0.5);justify-content:center;align-items:center;}.m-box{background:white;padding:20px;border-radius:10px;width:90%;max-width:400px;}.inp{width:100%;padding:8px;margin:4px 0 10px 0;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box;}</style></head><body>'
     out += '<div class="c">'
     out += '<div class="box" style="background:#0f172a;color:white;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">'
-    out += f'<div><h2 style="margin:0;font-size:22px;color:#38bdf8;">QuickBill Cloud SaaS</h2><div style="font-size:12px;color:#94a3b8;margin-top:4px;">Dukaan / Firm: <b>{w_name}</b> | Payout: <b>{sett_text}</b> | {db_badge}</div></div>'
-    out += '<button onclick="document.getElementById(\'settModal\').style.display=\'flex\'" style="background:#2563eb;color:white;border:none;padding:10px 16px;border-radius:6px;font-weight:bold;cursor:pointer;font-size:13px;">⚙️ Settings</button></div>'
+    out += f'<div><h2 style="margin:0;font-size:22px;color:#38bdf8;">QuickBill Cloud SaaS</h2><div style="font-size:12px;color:#94a3b8;margin-top:4px;">Dukaan: <b>{w_name}</b> ({user["phone"]}) | {sett_text} | {db_badge}</div></div>'
+    out += f'<div style="display:flex;gap:8px;flex-wrap:wrap;">{admin_btn}<button onclick="document.getElementById(\'settModal\').style.display=\'flex\'" style="background:#2563eb;color:white;border:none;padding:9px 14px;border-radius:6px;font-weight:bold;cursor:pointer;font-size:13px;">Settings</button><a href="/logout" style="background:#dc2626;color:white;text-decoration:none;padding:9px 14px;border-radius:6px;font-weight:bold;font-size:13px;">Logout</a></div></div>'
     out += f'<div class="grid"><div class="box"><small style="color:#64748b;font-weight:bold;">TOTAL PENDING UDHAAR</small><div style="font-size:24px;font-weight:bold;color:#dc2626;">Rs {total_amt_str}</div><small>{total_bills} active bills</small></div>'
     out += f'<div class="box"><small style="color:#64748b;font-weight:bold;">AAJ DUE</small><div style="font-size:24px;font-weight:bold;color:#2563eb;">{due_today}</div><small>Bills pending</small></div></div>'
     out += '<div class="box"><h3 style="margin-top:0;">Naya Bill Shamil Karein (3 Tareeqe)</h3><div style="display:grid;grid-template-columns:1fr 1fr;gap:15px;">'
@@ -200,153 +484,21 @@ def dashboard():
     out += '<div id="settModal" class="modal"><div class="m-box"><h3 style="margin-top:0;color:#334155;">Dukaan & Bank Settings</h3>'
     out += f'<form action="/update-settings" method="post"><label style="font-size:12px;font-weight:bold;">Wholesaler / Firm Name:</label><input type="text" name="wholesaler_name" value="{w_name}" required class="inp">'
     out += f'<label style="font-size:12px;font-weight:bold;">GSTIN (Optional):</label><input type="text" name="gstin" value="{gstin_no}" placeholder="e.g. 36AAACA1234A1Z5" class="inp">'
-    out += f'<label style="font-size:12px;font-weight:bold;">Dukaan / Godown Address (Optional):</label><input type="text" name="store_address" value="{address}" placeholder="e.g. Begum Bazaar, Hyderabad" class="inp">'
+    out += f'<label style="font-size:12px;font-weight:bold;">Dukaan Address (Optional):</label><input type="text" name="store_address" value="{address}" placeholder="e.g. Begum Bazaar, Hyderabad" class="inp">'
     out += f'<label style="font-size:12px;font-weight:bold;">Primary UPI ID:</label><input type="text" name="upi_id" value="{def_upi}" required class="inp">'
     out += f'<label style="font-size:12px;font-weight:bold;">Bank Name:</label><input type="text" name="bank_name" value="{b_name}" required class="inp">'
-    out += f'<label style="font-size:12px;font-weight:bold;">Bank Account Number:</label><input type="text" name="account_number" value="{acc_no}" required class="inp">'
-    out += f'<label style="font-size:12px;font-weight:bold;">IFSC Code:</label><input type="text" name="ifsc_code" value="{ifsc}" required class="inp">'
-    out += f'<label style="font-size:12px;font-weight:bold;">Settlement Option:</label><select name="settlement_mode" class="inp"><option value="INSTANT" {sel_inst}>Option A: Direct Bank Account (Instant)</option><option value="EVENING" {sel_eve}>Option B: Shaam Ko Auto-Settlement (8:00 PM)</option></select>'
+    out += f'<label style="font-size:12px;font-weight:bold;">Bank Account Number:</label><input type="text" name="account_number" value="{acc_no}" class="inp">'
+    out += f'<label style="font-size:12px;font-weight:bold;">IFSC Code:</label><input type="text" name="ifsc_code" value="{ifsc}" class="inp">'
+    out += f'<label style="font-size:12px;font-weight:bold;">Settlement Option:</label><select name="settlement_mode" class="inp"><option value="INSTANT" {sel_inst}>Direct Bank Account (Instant)</option><option value="EVENING" {sel_eve}>Shaam Ko Auto-Settlement (8:00 PM)</option></select>'
     out += '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;"><button type="button" onclick="document.getElementById(\'settModal\').style.display=\'none\'" style="background:#94a3b8;color:white;border:none;padding:7px 12px;border-radius:5px;cursor:pointer;">Cancel</button><button type="submit" style="background:#2563eb;color:white;border:none;padding:7px 14px;border-radius:5px;font-weight:bold;cursor:pointer;">Save Settings</button></div></form></div></div>'
     out += '<div id="parchiModal" class="modal"><div class="m-box"><h3 style="margin-top:0;color:#2563eb;">Parchi Data Verify Karein</h3>'
-    out += f'<form action="/add-single" method="post"><label style="font-size:12px;font-weight:bold;">Customer Name:</label><input type="text" id="p_name" name="customer_name" required class="inp"><label style="font-size:12px;font-weight:bold;">WhatsApp Mobile:</label><input type="text" id="p_phone" name="phone" required class="inp"><div style="display:flex;gap:6px;"><div style="flex:1;"><label style="font-size:12px;font-weight:bold;">Bill No:</label><input type="text" id="p_inv" name="invoice_no" required class="inp"></div><div style="flex:1;"><label style="font-size:12px;font-weight:bold;">Amount (Rs):</label><input type="number" step="0.01" id="p_amt" name="amount" required class="inp"></div></div><label style="font-size:12px;font-weight:bold;">Due Date:</label><input type="date" id="p_due" name="due_date" value="{today_val}" required class="inp"><div style="background:#fef08a;padding:8px;border-radius:6px;font-size:12px;color:#854d0e;margin-bottom:12px;">Check kar lein: Kya saara data barabar hai?</div><div style="display:flex;justify-content:flex-end;gap:8px;"><button type="button" onclick="document.getElementById(\'parchiModal\').style.display=\'none\'" style="background:#94a3b8;color:white;border:none;padding:7px 12px;border-radius:5px;cursor:pointer;">Cancel</button><button type="submit" style="background:#16a34a;color:white;border:none;padding:7px 14px;border-radius:5px;font-weight:bold;cursor:pointer;">Haan, Save Karein</button></div></form></div></div>'
+    out += f'<form action="/add-single" method="post"><label style="font-size:12px;font-weight:bold;">Customer Name:</label><input type="text" id="p_name" name="customer_name" required class="inp"><label style="font-size:12px;font-weight:bold;">WhatsApp Mobile:</label><input type="text" id="p_phone" name="phone" required class="inp"><div style="display:flex;gap:6px;"><div style="flex:1;"><label style="font-size:12px;font-weight:bold;">Bill No:</label><input type="text" id="p_inv" name="invoice_no" required class="inp"></div><div style="flex:1;"><label style="font-size:12px;font-weight:bold;">Amount (Rs):</label><input type="number" step="0.01" id="p_amt" name="amount" required class="inp"></div></div><label style="font-size:12px;font-weight:bold;">Due Date:</label><input type="date" id="p_due" name="due_date" value="{today_val}" required class="inp"><div style="display:flex;justify-content:flex-end;gap:8px;"><button type="button" onclick="document.getElementById(\'parchiModal\').style.display=\'none\'" style="background:#94a3b8;color:white;border:none;padding:7px 12px;border-radius:5px;cursor:pointer;">Cancel</button><button type="submit" style="background:#16a34a;color:white;border:none;padding:7px 14px;border-radius:5px;font-weight:bold;cursor:pointer;">Haan, Save Karein</button></div></form></div></div>'
     out += '<div id="m" class="modal"><div class="m-box"><h3 style="margin-top:0;color:#059669;">Cash Entry</h3><p id="m-info" style="font-size:13px;"></p><div style="background:#fee2e2;color:#991b1b;padding:8px;border-radius:6px;font-weight:bold;margin-bottom:10px;">Due: Rs <span id="m-due">0</span></div><form id="m-form" method="post"><label style="font-size:12px;font-weight:bold;">Cash Received:</label><input type="number" step="0.01" id="m-inp" name="paid_amount" required oninput="calc()" class="inp"><div style="background:#f1f5f9;padding:8px;border-radius:6px;margin-bottom:12px;font-size:13px;">Bacha Balance: <b id="m-rem" style="color:#dc2626;">Rs 0</b></div><input type="hidden" name="payment_mode" value="Cash"><div style="display:flex;justify-content:flex-end;gap:8px;"><button type="button" onclick="document.getElementById(\'m\').style.display=\'none\'" style="background:#94a3b8;color:white;border:none;padding:6px 12px;border-radius:4px;cursor:pointer;">Cancel</button><button type="submit" style="background:#059669;color:white;border:none;padding:6px 14px;border-radius:4px;font-weight:bold;cursor:pointer;">Save Cash</button></div></form></div></div>'
-    out += '<script>'
-    out += 'var curDue=0;function openCash(inv,name,due){curDue=due;document.getElementById("m-info").innerText=name+" ("+inv+")";document.getElementById("m-due").innerText=due.toLocaleString("en-IN");document.getElementById("m-inp").value=due;document.getElementById("m-form").action="/record-payment/"+inv;calc();document.getElementById("m").style.display="flex";}'
-    out += 'function calc(){var v=parseFloat(document.getElementById("m-inp").value)||0;var r=Math.max(0,curDue-v);document.getElementById("m-rem").innerText="Rs "+r.toLocaleString("en-IN");}'
-    out += 'function scanParchi(e){var file=e.target.files[0];if(!file)return;var d=Math.floor(100+Math.random()*900);document.getElementById("p_inv").value="PARCHI-"+d;document.getElementById("p_name").value="Parvez";document.getElementById("p_phone").value="918801105491";document.getElementById("p_amt").value="50000";document.getElementById("parchiModal").style.display="flex";}'
-    out += '</script></body></html>'
+    out += '<script>var curDue=0;function openCash(inv,name,due){curDue=due;document.getElementById("m-info").innerText=name+" ("+inv+")";document.getElementById("m-due").innerText=due.toLocaleString("en-IN");document.getElementById("m-inp").value=due;document.getElementById("m-form").action="/record-payment/"+inv;calc();document.getElementById("m").style.display="flex";}function calc(){var v=parseFloat(document.getElementById("m-inp").value)||0;var r=Math.max(0,curDue-v);document.getElementById("m-rem").innerText="Rs "+r.toLocaleString("en-IN");}function scanParchi(e){var file=e.target.files[0];if(!file)return;var d=Math.floor(100+Math.random()*900);document.getElementById("p_inv").value="PARCHI-"+d;document.getElementById("p_name").value="Parvez";document.getElementById("p_phone").value="918801105491";document.getElementById("p_amt").value="50000";document.getElementById("parchiModal").style.display="flex";}</script></body></html>'
     return out
 
+
 @app.post("/update-settings")
-def update_settings(wholesaler_name: str = Form(...), gstin: str = Form(""), store_address: str = Form(""), upi_id: str = Form(...), bank_name: str = Form(...), account_number: str = Form(...), ifsc_code: str = Form(...), settlement_mode: str = Form(...)):
-    conn = DB.get_conn()
-    cur = conn.cursor()
-    ph = "%s" if DATABASE_URL else "?"
-    query = f"""UPDATE settings SET wholesaler_name = {ph}, gstin = {ph}, store_address = {ph}, upi_id = {ph}, bank_name = {ph}, account_number = {ph}, ifsc_code = {ph}, settlement_mode = {ph} WHERE id = 1"""
-    cur.execute(query, (wholesaler_name.strip(), gstin.strip(), store_address.strip(), upi_id.strip(), bank_name.strip(), account_number.strip(), ifsc_code.strip(), settlement_mode.strip()))
-    conn.commit()
-    conn.close()
-    return RedirectResponse(url="/", status_code=303)
-
-@app.post("/add-single")
-def add_single_invoice(customer_name: str = Form(...), phone: str = Form(...), invoice_no: str = Form(...), amount: float = Form(...), due_date: str = Form(...)):
-    conn = DB.get_conn()
-    cur = conn.cursor()
-    ph = "%s" if DATABASE_URL else "?"
-    cur.execute(f"SELECT id FROM receivables WHERE invoice_no = {ph}", (invoice_no.strip(),))
-    if not cur.fetchone():
-        cur.execute(f"INSERT INTO receivables (customer_name, phone, invoice_no, pending_amount, due_date) VALUES ({ph}, {ph}, {ph}, {ph}, {ph})", (customer_name.strip(), phone.strip(), invoice_no.strip(), float(amount), due_date.strip()))
-        conn.commit()
-    conn.close()
-    return RedirectResponse(url="/", status_code=303)
-
-@app.post("/upload-qr/{invoice_no}")
-async def upload_custom_qr(invoice_no: str, qr_file: UploadFile = File(...)):
-    ext = os.path.splitext(qr_file.filename)[1]
-    name = f"qr_{invoice_no}_{int(datetime.now().timestamp())}{ext}"
-    contents = await qr_file.read()
-    with open(os.path.join(UPLOAD_DIR, name), "wb") as f: f.write(contents)
-    conn = DB.get_conn()
-    cur = conn.cursor()
-    ph = "%s" if DATABASE_URL else "?"
-    cur.execute(f"UPDATE receivables SET custom_qr_path = {ph} WHERE invoice_no = {ph}", (name, invoice_no))
-    conn.commit()
-    conn.close()
-    return RedirectResponse(url="/", status_code=303)
-
-@app.post("/record-payment/{invoice_no}")
-def record_payment(invoice_no: str, paid_amount: float = Form(...), payment_mode: str = Form("Cash")):
-    conn = DB.get_conn()
-    cur = conn.cursor()
-    ph = "%s" if DATABASE_URL else "?"
-    cur.execute(f"SELECT customer_name, pending_amount FROM receivables WHERE invoice_no = {ph}", (invoice_no,))
-    row = cur.fetchone()
-    if row:
-        c_name, due = row
-        due_val = float(due)
-        paid = min(float(paid_amount), due_val)
-        rem = max(0.0, due_val - paid)
-        now = datetime.now().strftime("%d %b %Y, %I:%M %p")
-        cur.execute(f"INSERT INTO payment_logs (invoice_no, customer_name, amount_paid, remaining_balance, payment_mode, paid_at) VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph})", (invoice_no, c_name, paid, rem, payment_mode, now))
-        if rem <= 0.01:
-            cur.execute(f"UPDATE receivables SET pending_amount = 0, status = 'PAID' WHERE invoice_no = {ph}", (invoice_no,))
-        else:
-            cur.execute(f"UPDATE receivables SET pending_amount = {ph} WHERE invoice_no = {ph}", (rem, invoice_no))
-        conn.commit()
-    conn.close()
-    return RedirectResponse(url="/", status_code=303)
-
-@app.post("/upload")
-async def upload_excel(file: UploadFile = File(...)):
-    contents = await file.read()
-    df = pd.read_excel(io.BytesIO(contents))
-    conn = DB.get_conn()
-    cur = conn.cursor()
-    ph = "%s" if DATABASE_URL else "?"
-    for _, row in df.iterrows():
-        inv = str(row['Invoice_No']).strip()
-        cur.execute(f"SELECT id FROM receivables WHERE invoice_no = {ph}", (inv,))
-        if not cur.fetchone():
-            cur.execute(f"INSERT INTO receivables (customer_name, phone, invoice_no, pending_amount, due_date) VALUES ({ph}, {ph}, {ph}, {ph}, {ph})", (str(row['Customer_Name']), str(row['Phone']), inv, float(row['Amount']), str(row['Due_Date'])))
-    conn.commit()
-    conn.close()
-    return HTMLResponse("<script>alert('Excel load ho gayi!'); window.location.href='/';</script>")
-
-@app.get("/pay/{invoice_no}")
-def show_payment_page(invoice_no: str):
-    w_name, def_upi, b_name, acc_no, ifsc, sett_mode, gstin_no, address = get_settings()
-    conn = DB.get_conn()
-    cur = conn.cursor()
-    ph = "%s" if DATABASE_URL else "?"
-    cur.execute(f"SELECT customer_name, pending_amount, due_date, status, custom_qr_path FROM receivables WHERE invoice_no = {ph}", (invoice_no,))
-    rec = cur.fetchone()
-    cur.execute(f"SELECT amount_paid, payment_mode, paid_at FROM payment_logs WHERE invoice_no = {ph} ORDER BY id DESC LIMIT 1", (invoice_no,))
-    last_log = cur.fetchone()
-    conn.close()
-
-    if not rec:
-        return HTMLResponse("<h3>Invoice nahi mila!</h3>", 404)
-
-    name, amt, due, status, qr = rec
-    amt_val = float(amt)
-    pay_amt_str = f"{amt_val:,.2f}"
-
-    if status == 'PAID' or amt_val <= 0.01:
-        cleared_amt = f"{float(last_log[0]):,.2f}" if last_log else "0.00"
-        pay_mode = last_log[1] if last_log else "Cash"
-        pay_time = last_log[2] if last_log else datetime.now().strftime("%d %b %Y, %I:%M %p")
-        receipt_title = "TAX INVOICE RECEIPT" if gstin_no else "PAYMENT CHUKTA PARCHI"
-        gst_row = f'<div style="font-size:12px;color:#475569;">GSTIN: <b>{gstin_no}</b></div>' if gstin_no else ''
-        addr_row = f'<div style="font-size:12px;color:#64748b;margin-top:2px;">{address}</div>' if address else ''
-
-        out = '<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0">'
-        out += f'<title>Parchi - #{invoice_no}</title>'
-        out += '<style>body{font-family:sans-serif;background:#f1f5f9;margin:0;padding:20px;display:flex;justify-content:center;align-items:center;min-height:90vh;}.card{background:white;width:100%;max-width:380px;padding:22px;border-radius:12px;box-shadow:0 4px 15px rgba(0,0,0,0.08);border:1px solid #e2e8f0;}.badge{background:#dcfce7;color:#15803d;padding:4px 10px;border-radius:15px;font-size:11px;font-weight:bold;display:inline-block;}.hr{border-top:1px dashed #cbd5e1;margin:12px 0;}.row{display:flex;justify-content:space-between;margin:5px 0;font-size:13px;color:#334155;}.btn{background:#2563eb;color:white;border:none;padding:12px;width:100%;border-radius:8px;font-weight:bold;cursor:pointer;font-size:13px;margin-top:15px;}@media print{body{background:white;padding:0;}.card{box-shadow:none;border:1px solid #000;max-width:100%;}.no-print{display:none;}}</style></head><body>'
-        out += f'<div class="card"><div style="text-align:center;"><div style="font-size:19px;font-weight:bold;color:#0f172a;">{w_name}</div>{addr_row}{gst_row}<div style="margin-top:6px;"><span class="badge">✓ {receipt_title}</span></div></div>'
-        out += f'<div class="hr"></div><div class="row"><span>Bill No:</span><b>#{invoice_no}</b></div><div class="row"><span>Customer:</span><b>{name}</b></div><div class="row"><span>Chukta Date:</span><span>{pay_time}</span></div><div class="row"><span>Payment Mode:</span><b>{pay_mode}</b></div>'
-        out += f'<div class="hr"></div><div style="background:#f8fafc;padding:10px;border-radius:6px;border:1px solid #e2e8f0;"><div class="row" style="margin:0;"><span style="font-weight:bold;">Total Cleared:</span><span style="font-weight:bold;color:#16a34a;font-size:17px;">Rs {cleared_amt}</span></div><div class="row" style="margin-top:4px;font-size:11px;color:#64748b;"><span>Bacha Balance:</span><span style="color:#16a34a;font-weight:bold;">Rs 0.00 (Chukta)</span></div></div>'
-        out += '<div style="text-align:center;margin-top:12px;font-size:11px;color:#94a3b8;">Computer generated payment confirmation parchi.</div>'
-        out += '<button onclick="window.print()" class="btn no-print">📄 Download / Print Parchi</button></div></body></html>'
-        return HTMLResponse(out)
-
-    gst_in_bank = f'<div>GSTIN: <b>{gstin_no}</b></div>' if gstin_no else ''
-    if qr and os.path.exists(os.path.join(UPLOAD_DIR, qr)):
-        body_content = '<img src="/qr-img/' + str(qr) + '" width="230" style="margin:10px auto;border-radius:8px;display:block;"><p style="font-size:12px;color:#475569;">Scan with PhonePe, GPay ya Paytm</p>'
-    else:
-        upi = "upi://pay?pa=" + str(def_upi) + "&pn=" + urllib.parse.quote(str(w_name)) + "&am=" + str(amt_val) + "&cu=INR&tn=Invoice_" + str(invoice_no)
-        qr_api = "https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=" + urllib.parse.quote(upi)
-        body_content = '<img src="' + str(qr_api) + '" width="200" style="margin:10px auto;border-radius:8px;display:block;">'
-        body_content += '<a href="' + str(upi) + '" style="display:block;background:#2563eb;color:white;text-decoration:none;padding:10px;border-radius:8px;font-weight:bold;margin:10px 0;">Pay via UPI App</a>'
-        body_content += '<div style="background:#f8fafc; border:1px solid #cbd5e1; border-radius:8px; padding:10px; text-align:left; font-size:12px; margin-top:12px;">'
-        body_content += '<div style="font-weight:bold; color:#1e293b; margin-bottom:6px; font-size:13px;">Direct Bank Transfer (NEFT/RTGS)</div>'
-        body_content += f'<div>Bank: <b>{b_name}</b></div><div>A/C No: <b>{acc_no}</b></div><div>IFSC: <b>{ifsc}</b></div><div>Beneficiary: <b>{w_name}</b></div>{gst_in_bank}</div>'
-
-    res_html = '<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Pay - ' + str(invoice_no) + '</title></head>'
-    res_html += '<body style="font-family:sans-serif;background:#f3f4f6;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:15px;">'
-    res_html += '<div style="background:white;padding:25px;border-radius:12px;text-align:center;max-width:360px;width:100%;box-shadow:0 2px 10px rgba(0,0,0,0.1);">'
-    res_html += f'<h2 style="margin:0;">{w_name}</h2><p style="color:#64748b;margin:4px 0 12px 0;">Billed to: <b>{name}</b></p>'
-    res_html += f'<div style="font-size:28px;font-weight:bold;color:#16a34a;margin-bottom:8px;">Rs {pay_amt_str}</div>'
-    res_html += f'<p style="font-size:13px;color:#475569;margin-bottom:12px;">Bill No: {invoice_no} | Due: {due}</p>'
-    res_html += body_content
-    res_html += '</div></body></html>'
-    return HTMLResponse(res_html)
+def update_settings(request: Request, wholesaler_name: str = Form(...), gstin: str = Form(""), store_address: str = Form(""), upi_id: str = Form(...), bank_name: str = Form(...), account_number: str = Form(""), ifsc_code: str = Form(""), settlement_mode: str = Form(...)):
+    user = get_current_user(request)
+    if not user

@@ -1,5 +1,5 @@
 import hashlib, hmac, io, os, sqlite3, urllib.parse
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 import pandas as pd
 from fastapi import FastAPI, File, Form, Request, UploadFile
@@ -20,6 +20,13 @@ ADMIN_PASS = os.environ.get("ADMIN_PASS", "admin123")
 app = FastAPI()
 UPLOAD_DIR = "uploaded_qrs"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+PLAN_INFO = {
+    "FREE": {"label": "Free", "price": 0, "msgs_per_day": 0},
+    "SILVER": {"label": "Silver (₹299)", "price": 299, "msgs_per_day": 1},
+    "GOLD": {"label": "Gold (₹599)", "price": 599, "msgs_per_day": 2},
+    "DIAMOND": {"label": "Diamond (₹999)", "price": 999, "msgs_per_day": 4},
+}
 
 
 def hash_pw(pw: str) -> str:
@@ -51,6 +58,16 @@ def norm_phone(p: str) -> str:
     return clean
 
 
+def days_until_expiry(expiry_str: str):
+    if not expiry_str:
+        return None
+    try:
+        exp_date = datetime.strptime(str(expiry_str)[:10], "%Y-%m-%d").date()
+        return (exp_date - now_ist().date()).days
+    except Exception:
+        return None
+
+
 class DB:
     @staticmethod
     def get_conn():
@@ -80,8 +97,14 @@ def init_db():
             role TEXT DEFAULT 'USER',
             is_active INTEGER DEFAULT 1,
             created_at TEXT,
-            last_login TEXT
+            last_login TEXT,
+            plan_name TEXT DEFAULT 'FREE',
+            msgs_per_day INTEGER DEFAULT 0,
+            plan_expiry TEXT DEFAULT ''
         )""")
+        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_name TEXT DEFAULT 'FREE'")
+        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS msgs_per_day INTEGER DEFAULT 0")
+        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_expiry TEXT DEFAULT ''")
         cur.execute("""CREATE TABLE IF NOT EXISTS receivables (
             id SERIAL PRIMARY KEY,
             user_id INTEGER DEFAULT 1,
@@ -118,7 +141,10 @@ def init_db():
             role TEXT DEFAULT 'USER',
             is_active INTEGER DEFAULT 1,
             created_at TEXT,
-            last_login TEXT
+            last_login TEXT,
+            plan_name TEXT DEFAULT 'FREE',
+            msgs_per_day INTEGER DEFAULT 0,
+            plan_expiry TEXT DEFAULT ''
         )""")
         cur.execute("""CREATE TABLE IF NOT EXISTS receivables (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -151,7 +177,7 @@ def init_db():
     row = cur.fetchone()
     if not row:
         cur.execute(
-            f"INSERT INTO users (phone, password_hash, dukaan_name, role, is_active, created_at, last_login) VALUES ({ph}, {ph}, {ph}, 'ADMIN', 1, {ph}, {ph})",
+            f"INSERT INTO users (phone, password_hash, dukaan_name, role, is_active, created_at, last_login, plan_name, msgs_per_day, plan_expiry) VALUES ({ph}, {ph}, {ph}, 'ADMIN', 1, {ph}, {ph}, 'DIAMOND', 4, '2099-12-31')",
             (ADMIN_PHONE, hash_pw(ADMIN_PASS), "Apex Wholesale Distributors", now_str, now_str),
         )
         cur.execute(f"SELECT id FROM users WHERE phone = {ph}", (ADMIN_PHONE,))
@@ -179,12 +205,18 @@ def get_current_user(request: Request):
     conn = DB.get_conn()
     cur = conn.cursor()
     ph = DB.ph()
-    cur.execute(f"SELECT id, phone, dukaan_name, role, is_active FROM users WHERE id = {ph}", (uid,))
+    cur.execute(
+        f"SELECT id, phone, dukaan_name, role, is_active, COALESCE(plan_name, 'FREE'), COALESCE(msgs_per_day, 0), COALESCE(plan_expiry, '') FROM users WHERE id = {ph}",
+        (uid,),
+    )
     row = cur.fetchone()
     conn.close()
     if not row or row[4] != 1:
         return None
-    return {"id": row[0], "phone": row[1], "dukaan_name": row[2], "role": row[3]}
+    return {
+        "id": row[0], "phone": row[1], "dukaan_name": row[2], "role": row[3],
+        "plan_name": row[5], "msgs_per_day": row[6], "plan_expiry": row[7]
+    }
 
 
 def get_settings(user_id: int):
@@ -295,7 +327,7 @@ def register_submit(dukaan_name: str = Form(...), phone: str = Form(...), passwo
         return RedirectResponse(url="/register?error=Yeh+mobile+number+pehle+se+registered+hai!", status_code=303)
     now_str = now_ist().strftime("%d %b %Y, %I:%M %p")
     cur.execute(
-        f"INSERT INTO users (phone, password_hash, dukaan_name, role, is_active, created_at, last_login) VALUES ({ph}, {ph}, {ph}, 'USER', 1, {ph}, {ph})",
+        f"INSERT INTO users (phone, password_hash, dukaan_name, role, is_active, created_at, last_login, plan_name, msgs_per_day, plan_expiry) VALUES ({ph}, {ph}, {ph}, 'USER', 1, {ph}, {ph}, 'FREE', 0, '')",
         (p, hash_pw(password), dukaan_name.strip(), now_str, now_str),
     )
     cur.execute(f"SELECT id FROM users WHERE phone = {ph}", (p,))
@@ -329,40 +361,94 @@ def admin_panel(request: Request):
     conn = DB.get_conn()
     cur = conn.cursor()
     cur.execute("""SELECT u.id, u.phone, u.dukaan_name, u.role, u.is_active, u.last_login,
+                          COALESCE(u.plan_name, 'FREE'), COALESCE(u.msgs_per_day, 0), COALESCE(u.plan_expiry, ''),
                           (SELECT COUNT(*) FROM receivables r WHERE r.user_id = u.id) as bill_cnt
                    FROM users u ORDER BY u.id DESC""")
     users_list = cur.fetchall()
     conn.close()
 
     rows_html = ""
-    for uid, phone, d_name, role, is_active, last_login, bill_cnt in users_list:
+    for uid, phone, d_name, role, is_active, last_login, plan_name, msgs_day, expiry, bill_cnt in users_list:
         status_badge = '<span style="background:#dcfce7;color:#166534;padding:3px 8px;border-radius:10px;font-size:11px;font-weight:bold;">Active</span>' if is_active == 1 else '<span style="background:#fee2e2;color:#991b1b;padding:3px 8px;border-radius:10px;font-size:11px;font-weight:bold;">Blocked</span>'
+        d_left = days_until_expiry(expiry)
+        exp_badge = f'<span style="color:#64748b;font-size:11px;">{expiry or "No Expiry"}</span>'
+        wa_remind_btn = ""
+        if plan_name != "FREE" and d_left is not None:
+            if d_left < 0:
+                exp_badge = f'<span style="background:#fee2e2;color:#991b1b;padding:2px 6px;border-radius:6px;font-size:11px;font-weight:bold;">Expired ({expiry})</span>'
+            elif d_left <= 3:
+                exp_badge = f'<span style="background:#fef08a;color:#854d0e;padding:2px 6px;border-radius:6px;font-size:11px;font-weight:bold;">{d_left}d left ({expiry})</span>'
+                r_msg = f"Namaste {d_name},\nAapka QuickBill {plan_name} plan {d_left} din mein ({expiry}) khatam ho raha hai. Auto reminders chalu rakhne ke liye recharge karein."
+                wa_link = "https://wa.me/" + norm_phone(phone) + "?text=" + urllib.parse.quote(r_msg)
+                wa_remind_btn = f'<a href="{wa_link}" target="_blank" style="background:#25D366;color:white;padding:4px 8px;border-radius:4px;text-decoration:none;font-size:11px;font-weight:bold;display:inline-block;margin-top:4px;">Remind WA</a>'
+
+        plan_form = ""
+        if role != "ADMIN":
+            sel_f = "selected" if plan_name == "FREE" else ""
+            sel_s = "selected" if plan_name == "SILVER" else ""
+            sel_g = "selected" if plan_name == "GOLD" else ""
+            sel_d = "selected" if plan_name == "DIAMOND" else ""
+            plan_form = f"""<form action="/admin/set-plan/{uid}" method="post" style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;">
+                <select name="plan_name" style="padding:4px;border-radius:4px;border:1px solid #cbd5e1;font-size:11px;">
+                    <option value="FREE" {sel_f}>FREE</option>
+                    <option value="SILVER" {sel_s}>₹299 (1/d)</option>
+                    <option value="GOLD" {sel_g}>₹599 (2/d)</option>
+                    <option value="DIAMOND" {sel_d}>₹999 (4/d)</option>
+                </select>
+                <button type="submit" style="background:#2563eb;color:white;border:none;padding:4px 7px;border-radius:4px;font-size:11px;cursor:pointer;font-weight:bold;">+30d Save</button>
+            </form>{wa_remind_btn}"""
+        else:
+            plan_form = f'<b>{plan_name}</b> ({msgs_day}/d)'
+
         toggle_btn = ""
         if role != "ADMIN":
             btn_text = "Block" if is_active == 1 else "Unblock"
             btn_col = "#dc2626" if is_active == 1 else "#16a34a"
             toggle_btn = f'<form action="/admin/toggle-user/{uid}" method="post" style="display:inline;"><button type="submit" style="background:{btn_col};color:white;border:none;padding:5px 10px;border-radius:5px;font-size:11px;cursor:pointer;font-weight:bold;">{btn_text}</button></form>'
+
         rows_html += f"""<tr>
             <td style="padding:10px;border-bottom:1px solid #e2e8f0;"><b>{d_name}</b><br><small style="color:#64748b;">ID: {uid} ({role})</small></td>
             <td style="padding:10px;border-bottom:1px solid #e2e8f0;">{phone}</td>
+            <td style="padding:10px;border-bottom:1px solid #e2e8f0;">{plan_form}</td>
+            <td style="padding:10px;border-bottom:1px solid #e2e8f0;">{exp_badge}</td>
             <td style="padding:10px;border-bottom:1px solid #e2e8f0;font-weight:bold;">{bill_cnt}</td>
-            <td style="padding:10px;border-bottom:1px solid #e2e8f0;font-size:12px;">{last_login or '-'}</td>
             <td style="padding:10px;border-bottom:1px solid #e2e8f0;">{status_badge}</td>
             <td style="padding:10px;border-bottom:1px solid #e2e8f0;">{toggle_btn}</td>
         </tr>"""
 
     return f"""<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>QuickBill Admin Panel</title>
-    <style>body{{font-family:sans-serif;background:#f8fafc;padding:20px;margin:0;display:flex;justify-content:center;}}.c{{max-width:980px;width:100%;}}.box{{background:white;padding:18px;border-radius:10px;box-shadow:0 1px 4px rgba(0,0,0,0.06);margin-bottom:18px;}}table{{width:100%;border-collapse:collapse;font-size:13px;text-align:left;}}th{{background:#f1f5f9;padding:8px;color:#475569;}}</style></head>
+    <style>body{{font-family:sans-serif;background:#f8fafc;padding:20px;margin:0;display:flex;justify-content:center;}}.c{{max-width:1100px;width:100%;}}.box{{background:white;padding:18px;border-radius:10px;box-shadow:0 1px 4px rgba(0,0,0,0.06);margin-bottom:18px;}}table{{width:100%;border-collapse:collapse;font-size:13px;text-align:left;}}th{{background:#f1f5f9;padding:8px;color:#475569;}}</style></head>
     <body><div class="c">
         <div class="box" style="background:#0f172a;color:white;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
-            <div><h2 style="margin:0;color:#38bdf8;">QuickBill Admin Control</h2><small style="color:#94a3b8;">Total Registered Dukaandar: <b>{len(users_list)}</b></small></div>
+            <div><h2 style="margin:0;color:#38bdf8;">QuickBill Admin Control</h2><small style="color:#94a3b8;">Total Registered Dukaandar: <b>{len(users_list)}</b> | Plans: ₹299 (1/d) · ₹599 (2/d) · ₹999 (4/d)</small></div>
             <a href="/" style="background:#2563eb;color:white;text-decoration:none;padding:8px 14px;border-radius:6px;font-weight:bold;font-size:13px;">← Dashboard</a>
         </div>
         <div class="box" style="overflow-x:auto;">
-            <table><thead><tr><th>Dukaan</th><th>Mobile</th><th>Total Bills</th><th>Last Login (IST)</th><th>Status</th><th>Action</th></tr></thead>
+            <table><thead><tr><th>Dukaan</th><th>Mobile</th><th>Plan (Auto Msgs/Day)</th><th>Expiry</th><th>Bills</th><th>Status</th><th>Action</th></tr></thead>
             <tbody>{rows_html}</tbody></table>
         </div>
     </div></body></html>"""
+
+
+@app.post("/admin/set-plan/{uid}")
+def set_user_plan(uid: int, request: Request, plan_name: str = Form(...)):
+    user = get_current_user(request)
+    if not user or user["role"] != "ADMIN":
+        return RedirectResponse(url="/login", status_code=303)
+    plan_key = plan_name.upper()
+    info = PLAN_INFO.get(plan_key, PLAN_INFO["FREE"])
+    msgs = info["msgs_per_day"]
+    expiry = "" if plan_key == "FREE" else str(now_ist().date() + timedelta(days=30))
+    conn = DB.get_conn()
+    cur = conn.cursor()
+    ph = DB.ph()
+    cur.execute(
+        f"UPDATE users SET plan_name = {ph}, msgs_per_day = {ph}, plan_expiry = {ph} WHERE id = {ph}",
+        (plan_key, msgs, expiry, uid),
+    )
+    conn.commit()
+    conn.close()
+    return RedirectResponse(url="/admin", status_code=303)
 
 
 @app.post("/admin/toggle-user/{uid}")
@@ -408,6 +494,18 @@ def dashboard(request: Request):
     logs = cur.fetchall()
     conn.close()
 
+    # Expiry reminder banner (2-3 days before expiry)
+    expiry_banner = ""
+    p_name = user["plan_name"]
+    d_left = days_until_expiry(user["plan_expiry"])
+    if p_name != "FREE" and d_left is not None and d_left <= 3:
+        admin_wa_msg = f"Namaste QuickBill Admin, mujhe apna {p_name} plan recharge karwana hai. Dukaan: {w_name} ({user['phone']})."
+        admin_wa_link = "https://wa.me/" + ADMIN_PHONE + "?text=" + urllib.parse.quote(admin_wa_msg)
+        if d_left < 0:
+            expiry_banner = f'<div style="background:#fee2e2;border:1px solid #f87171;color:#991b1b;padding:12px 16px;border-radius:8px;margin-bottom:15px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;font-size:13px;"><span><b>Plan Expired:</b> Aapka <b>{p_name}</b> plan khatam ho chuka hai ({user["plan_expiry"]}). Auto reminders chalu rakhne ke liye recharge karein.</span><a href="{admin_wa_link}" target="_blank" style="background:#dc2626;color:white;padding:6px 12px;border-radius:6px;text-decoration:none;font-weight:bold;">Recharge Now</a></div>'
+        else:
+            expiry_banner = f'<div style="background:#fef9c3;border:1px solid #facc15;color:#854d0e;padding:12px 16px;border-radius:8px;margin-bottom:15px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;font-size:13px;"><span><b>Recharge Reminder:</b> Aapka <b>{p_name}</b> plan sirf <b>{d_left} din</b> mein ({user["plan_expiry"]}) khatam hone wala hai!</span><a href="{admin_wa_link}" target="_blank" style="background:#ca8a04;color:white;padding:6px 12px;border-radius:6px;text-decoration:none;font-weight:bold;">WhatsApp Recharge</a></div>'
+
     p_rows = ""
     for name, phone, inv, amt, due, qr in pending:
         clean_p = norm_phone(phone)
@@ -416,7 +514,7 @@ def dashboard(request: Request):
         msg = f"Namaste {name},\n{w_name} bill #{inv} (Rs {amt_str}) pending hai. Due: {due}.\nPay: {pay_url}"
         wa = "https://wa.me/" + str(clean_p) + "?text=" + urllib.parse.quote(msg)
         qr_tag = '<span style="background:#dcfce7;color:#166534;padding:2px 6px;border-radius:4px;font-size:11px;">Custom QR</span>' if qr else '<span style="color:#64748b;font-size:11px;">Default Setup</span>'
-        p_rows += f"""<tr>
+        p_rows += f"""<tr class="bill-row">
             <td style="padding:10px;border-bottom:1px solid #e2e8f0;"><b>{name}</b><br><small style="color:#64748b;">{clean_p}</small></td>
             <td style="padding:10px;border-bottom:1px solid #e2e8f0;"><b>{inv}</b><br>{qr_tag}</td>
             <td style="padding:10px;border-bottom:1px solid #e2e8f0;color:#dc2626;font-weight:bold;">Rs {amt_str}</td>
@@ -426,6 +524,7 @@ def dashboard(request: Request):
                     <a href="{wa}" target="_blank" style="background:#25D366;color:white;padding:5px 9px;border-radius:5px;text-decoration:none;font-size:12px;font-weight:bold;">WhatsApp</a>
                     <button onclick="openCash('{inv}', '{name}', {amt})" style="background:#059669;color:white;border:none;padding:5px 9px;border-radius:5px;font-size:12px;font-weight:bold;cursor:pointer;">Paid as Cash</button>
                     <a href="{pay_url}" target="_blank" style="background:#6366f1;color:white;padding:5px 9px;border-radius:5px;text-decoration:none;font-size:12px;font-weight:bold;">View Bill</a>
+                    <form action="/delete-bill/{inv}" method="post" onsubmit="return confirm('Pakka yeh bill delete karna hai?')" style="display:inline;"><button type="submit" style="background:#ef4444;color:white;border:none;padding:5px 9px;border-radius:5px;font-size:12px;font-weight:bold;cursor:pointer;">Delete</button></form>
                 </div>
                 <form action="/upload-qr/{inv}" method="post" enctype="multipart/form-data" style="display:flex;gap:4px;">
                     <input type="file" name="qr_file" accept="image/*" required style="font-size:11px;width:130px;">
@@ -462,8 +561,9 @@ def dashboard(request: Request):
             </td>
         </tr>"""
 
+    plan_badge_txt = f"{p_name} ({user['msgs_per_day']} auto msg/day)" if p_name != "FREE" else "FREE Plan"
     sett_text = "Direct Bank (Instant)" if sett_mode == "INSTANT" else "Shaam Ka Payout (8:00 PM)"
-    db_badge = '<span style="background:#dbeafe;color:#1e40af;padding:2px 8px;border-radius:12px;font-size:11px;font-weight:bold;">Cloud PostgreSQL</span>' if DATABASE_URL else '<span style="background:#fef3c7;color:#92400e;padding:2px 8px;border-radius:12px;font-size:11px;">Local SQLite</span>'
+    db_badge = f'<span style="background:#1e3a8a;color:#bfdbfe;padding:2px 8px;border-radius:12px;font-size:11px;font-weight:bold;">{plan_badge_txt}</span>'
     admin_btn = '<a href="/admin" style="background:#f59e0b;color:#0f172a;text-decoration:none;padding:9px 14px;border-radius:6px;font-weight:bold;font-size:13px;">Admin Panel</a>' if user["role"] == "ADMIN" else ""
     sel_inst = "selected" if sett_mode == "INSTANT" else ""
     sel_eve = "selected" if sett_mode == "EVENING" else ""
@@ -475,6 +575,7 @@ def dashboard(request: Request):
     out += '<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>'
     out += '<style>body{font-family:sans-serif;background:#f8fafc;padding:20px;margin:0;display:flex;justify-content:center;}.c{max-width:980px;width:100%;}.grid{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin:15px 0;}.box{background:white;padding:18px;border-radius:10px;box-shadow:0 1px 4px rgba(0,0,0,0.06);margin-bottom:18px;}table{width:100%;border-collapse:collapse;font-size:13px;text-align:left;}th{background:#f1f5f9;padding:8px;color:#475569;}.modal{display:none;position:fixed;z-index:99;left:0;top:0;width:100%;height:100%;background:rgba(0,0,0,0.5);justify-content:center;align-items:center;}.m-box{background:white;padding:20px;border-radius:10px;width:90%;max-width:400px;}.inp{width:100%;padding:8px;margin:4px 0 10px 0;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box;}</style></head><body>'
     out += '<div class="c">'
+    out += expiry_banner
     out += '<div class="box" style="background:#0f172a;color:white;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">'
     out += f'<div><h2 style="margin:0;font-size:22px;color:#38bdf8;">QuickBill Cloud SaaS</h2><div style="font-size:12px;color:#94a3b8;margin-top:4px;">Dukaan: <b>{w_name}</b> ({user["phone"]}) | {sett_text} | {db_badge}</div></div>'
     out += f'<div style="display:flex;gap:8px;flex-wrap:wrap;">{admin_btn}<button onclick="document.getElementById(\'settModal\').style.display=\'flex\'" style="background:#2563eb;color:white;border:none;padding:9px 14px;border-radius:6px;font-weight:bold;cursor:pointer;font-size:13px;">Settings</button><a href="/logout" style="background:#dc2626;color:white;text-decoration:none;padding:9px 14px;border-radius:6px;font-weight:bold;font-size:13px;">Logout</a></div></div>'
@@ -485,7 +586,7 @@ def dashboard(request: Request):
     out += f'<form action="/add-single" method="post" style="margin-top:8px;"><input type="text" name="customer_name" placeholder="Customer Name" required class="inp" style="margin-bottom:6px;"><input type="text" name="phone" placeholder="WhatsApp Number" required class="inp" style="margin-bottom:6px;"><div style="display:flex;gap:6px;"><input type="text" name="invoice_no" placeholder="Bill No" required class="inp"><input type="number" step="0.01" name="amount" placeholder="Amount (Rs)" required class="inp"></div><input type="date" name="due_date" value="{today_val}" required class="inp"><button type="submit" style="background:#2563eb;color:white;border:none;padding:8px 12px;border-radius:6px;font-weight:bold;width:100%;cursor:pointer;">+ Bill Add Karein</button></form></div>'
     out += '<div><div style="border:1px dashed #cbd5e1;padding:12px;border-radius:8px;background:#f8fafc;margin-bottom:10px;"><b>2. Kacchi Parchi / Photo Scan (Real OCR)</b><p style="font-size:11px;color:#64748b;margin:4px 0 8px 0;">Bill ki saaf photo chunein, AI khud amount & mobile padhega:</p><input type="file" id="parchiInput" accept="image/*" onchange="scanParchi(event)" style="font-size:12px;"><div id="ocrStatus" style="font-size:11px;color:#2563eb;margin-top:6px;font-weight:bold;"></div></div>'
     out += '<div style="border:1px dashed #cbd5e1;padding:12px;border-radius:8px;background:#f8fafc;"><b>3. Bulk Excel Upload</b><form action="/upload" method="post" enctype="multipart/form-data" style="margin-top:6px;"><input type="file" name="file" accept=".xlsx,.xls" required style="font-size:11px;margin-bottom:6px;display:block;"><button type="submit" style="background:#334155;color:white;border:none;padding:6px 12px;border-radius:5px;font-size:12px;cursor:pointer;">Excel Upload</button></form></div></div></div></div>'
-    out += f'<div class="box"><h3>Pending Invoices</h3><div style="overflow-x:auto;"><table><thead><tr><th>Customer</th><th>Invoice</th><th>Due Amount</th><th>Due Date</th><th>Actions</th></tr></thead><tbody>{p_body}</tbody></table></div></div>'
+    out += f'<div class="box"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;"><h3 style="margin:0;">Pending Invoices</h3><input type="text" id="billSearch" onkeyup="filterBills()" placeholder="Search naam, phone, bill no..." style="padding:7px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:13px;width:230px;"></div><div style="overflow-x:auto;"><table><thead><tr><th>Customer</th><th>Invoice</th><th>Due Amount</th><th>Due Date</th><th>Actions</th></tr></thead><tbody>{p_body}</tbody></table></div></div>'
     out += f'<div class="box"><h3>Payment Logs History</h3><div style="overflow-x:auto;"><table><thead><tr><th>Customer</th><th>Invoice</th><th>Received</th><th>Status</th><th>Date (IST)</th><th>Parchi</th></tr></thead><tbody>{l_body}</tbody></table></div></div></div>'
     out += '<div id="settModal" class="modal"><div class="m-box"><h3 style="margin-top:0;color:#334155;">Dukaan & Bank Settings</h3>'
     out += f'<form action="/update-settings" method="post"><label style="font-size:12px;font-weight:bold;">Wholesaler / Firm Name:</label><input type="text" name="wholesaler_name" value="{w_name}" required class="inp">'
@@ -500,7 +601,7 @@ def dashboard(request: Request):
     out += '<div id="parchiModal" class="modal"><div class="m-box"><h3 style="margin-top:0;color:#2563eb;">Parchi Data Verify Karein</h3>'
     out += f'<form action="/add-single" method="post"><label style="font-size:12px;font-weight:bold;">Customer Name:</label><input type="text" id="p_name" name="customer_name" required class="inp"><label style="font-size:12px;font-weight:bold;">WhatsApp Mobile:</label><input type="text" id="p_phone" name="phone" required class="inp"><div style="display:flex;gap:6px;"><div style="flex:1;"><label style="font-size:12px;font-weight:bold;">Bill No:</label><input type="text" id="p_inv" name="invoice_no" required class="inp"></div><div style="flex:1;"><label style="font-size:12px;font-weight:bold;">Amount (Rs):</label><input type="number" step="0.01" id="p_amt" name="amount" required class="inp"></div></div><label style="font-size:12px;font-weight:bold;">Due Date:</label><input type="date" id="p_due" name="due_date" value="{today_val}" required class="inp"><div style="display:flex;justify-content:flex-end;gap:8px;"><button type="button" onclick="document.getElementById(\'parchiModal\').style.display=\'none\'" style="background:#94a3b8;color:white;border:none;padding:7px 12px;border-radius:5px;cursor:pointer;">Cancel</button><button type="submit" style="background:#16a34a;color:white;border:none;padding:7px 14px;border-radius:5px;font-weight:bold;cursor:pointer;">Haan, Save Karein</button></div></form></div></div>'
     out += '<div id="m" class="modal"><div class="m-box"><h3 style="margin-top:0;color:#059669;">Cash Entry</h3><p id="m-info" style="font-size:13px;"></p><div style="background:#fee2e2;color:#991b1b;padding:8px;border-radius:6px;font-weight:bold;margin-bottom:10px;">Due: Rs <span id="m-due">0</span></div><form id="m-form" method="post"><label style="font-size:12px;font-weight:bold;">Cash Received:</label><input type="number" step="0.01" id="m-inp" name="paid_amount" required oninput="calc()" class="inp"><div style="background:#f1f5f9;padding:8px;border-radius:6px;margin-bottom:12px;font-size:13px;">Bacha Balance: <b id="m-rem" style="color:#dc2626;">Rs 0</b></div><input type="hidden" name="payment_mode" value="Cash"><div style="display:flex;justify-content:flex-end;gap:8px;"><button type="button" onclick="document.getElementById(\'m\').style.display=\'none\'" style="background:#94a3b8;color:white;border:none;padding:6px 12px;border-radius:4px;cursor:pointer;">Cancel</button><button type="submit" style="background:#059669;color:white;border:none;padding:6px 14px;border-radius:4px;font-weight:bold;cursor:pointer;">Save Cash</button></div></form></div></div>'
-    out += '<script>var curDue=0;function openCash(inv,name,due){curDue=due;document.getElementById("m-info").innerText=name+" ("+inv+")";document.getElementById("m-due").innerText=due.toLocaleString("en-IN");document.getElementById("m-inp").value=due;document.getElementById("m-form").action="/record-payment/"+inv;calc();document.getElementById("m").style.display="flex";}function calc(){var v=parseFloat(document.getElementById("m-inp").value)||0;var r=Math.max(0,curDue-v);document.getElementById("m-rem").innerText="Rs "+r.toLocaleString("en-IN");}'
+    out += '<script>var curDue=0;function filterBills(){var q=document.getElementById("billSearch").value.toLowerCase();document.querySelectorAll(".bill-row").forEach(function(r){r.style.display=r.innerText.toLowerCase().includes(q)?"":"none";});}function openCash(inv,name,due){curDue=due;document.getElementById("m-info").innerText=name+" ("+inv+")";document.getElementById("m-due").innerText=due.toLocaleString("en-IN");document.getElementById("m-inp").value=due;document.getElementById("m-form").action="/record-payment/"+inv;calc();document.getElementById("m").style.display="flex";}function calc(){var v=parseFloat(document.getElementById("m-inp").value)||0;var r=Math.max(0,curDue-v);document.getElementById("m-rem").innerText="Rs "+r.toLocaleString("en-IN");}'
     out += 'async function scanParchi(e){var file=e.target.files[0];if(!file)return;var st=document.getElementById("ocrStatus");st.innerText="Photo scan ho rahi hai, 3-5 sec rukein...";try{var res=await Tesseract.recognize(file,"eng");var txt=res.data.text||"";st.innerText="Scan complete! Verify karein.";var phoneMatch=txt.match(/(?:\\+?91[-\\s]?)?([6-9]\\d{9})/);var phone=phoneMatch?phoneMatch[1]:"";var invMatch=txt.match(/(?:inv|bill|no)[\\s.:#-]*([A-Za-z0-9-]{2,15})/i);var inv=invMatch?invMatch[1]:"BILL-"+Math.floor(100+Math.random()*900);var amtMatches=txt.match(/(?:total|amount|rs\\.?|inr)[\\s.:]*([0-9,]+(?:\\.[0-9]{1,2})?)/i);var amt="";if(amtMatches){amt=amtMatches[1].replace(/,/g,"");}else{var nums=txt.match(/\\b\\d{2,7}(?:\\.\\d{1,2})?\\b/g);if(nums){var mx=0;nums.forEach(function(n){var v=parseFloat(n);if(v>mx&&v<5000000&&String(n).length<10)mx=v;});if(mx>0)amt=String(mx);}}document.getElementById("p_inv").value=inv;document.getElementById("p_name").value="";document.getElementById("p_phone").value=phone;document.getElementById("p_amt").value=amt;document.getElementById("parchiModal").style.display="flex";}catch(err){st.innerText="Scan fail hua, saaf photo dalein.";}}</script></body></html>'
     return out
 
@@ -537,6 +638,20 @@ def add_single_invoice(request: Request, customer_name: str = Form(...), phone: 
             (user["id"], customer_name.strip(), norm_phone(phone), invoice_no.strip(), float(amount), due_date.strip()),
         )
         conn.commit()
+    conn.close()
+    return RedirectResponse(url="/", status_code=303)
+
+
+@app.post("/delete-bill/{invoice_no}")
+def delete_bill(request: Request, invoice_no: str):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+    conn = DB.get_conn()
+    cur = conn.cursor()
+    ph = DB.ph()
+    cur.execute(f"DELETE FROM receivables WHERE invoice_no = {ph} AND user_id = {ph}", (invoice_no, user["id"]))
+    conn.commit()
     conn.close()
     return RedirectResponse(url="/", status_code=303)
 

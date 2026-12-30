@@ -91,7 +91,8 @@ def init_db():
             remaining_balance NUMERIC(12,2), payment_mode TEXT, paid_at TEXT
         )""")
         cur.execute("""CREATE TABLE IF NOT EXISTS settings (
-            user_id INTEGER PRIMARY KEY,
+            id INTEGER PRIMARY KEY,
+            user_id INTEGER DEFAULT 1,
             wholesaler_name TEXT DEFAULT 'My Dukaan',
             upi_id TEXT DEFAULT 'mydukaan@upi',
             bank_name TEXT DEFAULT 'HDFC Bank',
@@ -101,8 +102,7 @@ def init_db():
             gstin TEXT DEFAULT '',
             store_address TEXT DEFAULT ''
         )""")
-        # Safe migrations for existing tables
-        for tbl in ("receivables", "payment_logs",  "settings"):
+        for tbl in ("receivables", "payment_logs", "settings"):
             cur.execute(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS user_id INTEGER DEFAULT 1")
     else:
         cur.execute("""CREATE TABLE IF NOT EXISTS users (
@@ -129,7 +129,8 @@ def init_db():
             remaining_balance REAL, payment_mode TEXT, paid_at TEXT
         )""")
         cur.execute("""CREATE TABLE IF NOT EXISTS settings (
-            user_id INTEGER PRIMARY KEY,
+            id INTEGER PRIMARY KEY,
+            user_id INTEGER DEFAULT 1,
             wholesaler_name TEXT DEFAULT 'My Dukaan',
             upi_id TEXT DEFAULT 'mydukaan@upi',
             bank_name TEXT DEFAULT 'HDFC Bank',
@@ -140,7 +141,6 @@ def init_db():
             store_address TEXT DEFAULT ''
         )""")
 
-    # Create default admin user if not exists
     now_str = datetime.now().strftime("%d %b %Y, %I:%M %p")
     cur.execute(f"SELECT id FROM users WHERE phone = {ph}", (ADMIN_PHONE,))
     row = cur.fetchone()
@@ -157,8 +157,8 @@ def init_db():
     cur.execute(f"SELECT user_id FROM settings WHERE user_id = {ph}", (admin_id,))
     if not cur.fetchone():
         cur.execute(
-            f"INSERT INTO settings (user_id, wholesaler_name, upi_id, bank_name, account_number, ifsc_code, settlement_mode, gstin, store_address) VALUES ({ph}, 'Apex Wholesale Distributors', 'apexdistributors@upi', 'HDFC Bank', '5010045892145', 'HDFC0000123', 'INSTANT', '', '')",
-            (admin_id,),
+            f"INSERT INTO settings (id, user_id, wholesaler_name, upi_id, bank_name, account_number, ifsc_code, settlement_mode, gstin, store_address) VALUES ({ph}, {ph}, 'Apex Wholesale Distributors', 'apexdistributors@upi', 'HDFC Bank', '5010045892145', 'HDFC0000123', 'INSTANT', '', '')",
+            (admin_id, admin_id),
         )
     conn.commit()
     conn.close()
@@ -296,7 +296,6 @@ def register_submit(dukaan_name: str = Form(...), phone: str = Form(...), passwo
     cur.execute(f"SELECT id FROM users WHERE phone = {ph}", (p,))
     new_uid = cur.fetchone()[0]
     cur.execute(
-       cur.execute(
         f"INSERT INTO settings (id, user_id, wholesaler_name, upi_id, bank_name, account_number, ifsc_code, settlement_mode, gstin, store_address) VALUES ({ph}, {ph}, {ph}, 'mydukaan@upi', 'HDFC Bank', '', '', 'INSTANT', '', '')",
         (new_uid, new_uid, dukaan_name.strip()),
     )

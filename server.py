@@ -1,16 +1,21 @@
 import hashlib, hmac, io, os, sqlite3, urllib.parse
 from datetime import date, datetime
+from zoneinfo import ZoneInfo
 import pandas as pd
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+
+IST = ZoneInfo("Asia/Kolkata")
+def now_ist():
+    return datetime.now(IST)
 
 DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
 if DATABASE_URL:
     import psycopg2
 
 SECRET_KEY = os.environ.get("SECRET_KEY", "quickbill_secret_2026_secure_key")
-ADMIN_PHONE = "918801105491"
-ADMIN_PASS = "admin123"
+ADMIN_PHONE = os.environ.get("ADMIN_PHONE", "918801105491")
+ADMIN_PASS = os.environ.get("ADMIN_PASS", "admin123")
 
 app = FastAPI()
 UPLOAD_DIR = "uploaded_qrs"
@@ -141,7 +146,7 @@ def init_db():
             store_address TEXT DEFAULT ''
         )""")
 
-    now_str = datetime.now().strftime("%d %b %Y, %I:%M %p")
+    now_str = now_ist().strftime("%d %b %Y, %I:%M %p")
     cur.execute(f"SELECT id FROM users WHERE phone = {ph}", (ADMIN_PHONE,))
     row = cur.fetchone()
     if not row:
@@ -240,7 +245,7 @@ def login_submit(phone: str = Form(...), password: str = Form(...)):
     if row[2] != 1:
         conn.close()
         return RedirectResponse(url="/login?error=Aapka+account+blocked+hai.+Admin+se+sampark+karein.", status_code=303)
-    now_str = datetime.now().strftime("%d %b %Y, %I:%M %p")
+    now_str = now_ist().strftime("%d %b %Y, %I:%M %p")
     cur.execute(f"UPDATE users SET last_login = {ph} WHERE id = {ph}", (now_str, row[0]))
     conn.commit()
     conn.close()
@@ -288,7 +293,7 @@ def register_submit(dukaan_name: str = Form(...), phone: str = Form(...), passwo
     if cur.fetchone():
         conn.close()
         return RedirectResponse(url="/register?error=Yeh+mobile+number+pehle+se+registered+hai!", status_code=303)
-    now_str = datetime.now().strftime("%d %b %Y, %I:%M %p")
+    now_str = now_ist().strftime("%d %b %Y, %I:%M %p")
     cur.execute(
         f"INSERT INTO users (phone, password_hash, dukaan_name, role, is_active, created_at, last_login) VALUES ({ph}, {ph}, {ph}, 'USER', 1, {ph}, {ph})",
         (p, hash_pw(password), dukaan_name.strip(), now_str, now_str),
@@ -354,7 +359,7 @@ def admin_panel(request: Request):
             <a href="/" style="background:#2563eb;color:white;text-decoration:none;padding:8px 14px;border-radius:6px;font-weight:bold;font-size:13px;">← Dashboard</a>
         </div>
         <div class="box" style="overflow-x:auto;">
-            <table><thead><tr><th>Dukaan</th><th>Mobile</th><th>Total Bills</th><th>Last Login</th><th>Status</th><th>Action</th></tr></thead>
+            <table><thead><tr><th>Dukaan</th><th>Mobile</th><th>Total Bills</th><th>Last Login (IST)</th><th>Status</th><th>Action</th></tr></thead>
             <tbody>{rows_html}</tbody></table>
         </div>
     </div></body></html>"""
@@ -391,7 +396,7 @@ def dashboard(request: Request):
     ph = DB.ph()
     cur.execute(f"SELECT COUNT(*), COALESCE(SUM(pending_amount), 0) FROM receivables WHERE status = 'PENDING' AND user_id = {ph}", (uid,))
     total_bills, total_amount = cur.fetchone()
-    today_val = str(date.today())
+    today_val = str(now_ist().date())
 
     cur.execute(f"SELECT COUNT(*) FROM receivables WHERE status = 'PENDING' AND due_date <= {ph} AND user_id = {ph}", (today_val, uid))
     due_today = cur.fetchone()[0]
@@ -467,6 +472,7 @@ def dashboard(request: Request):
     total_amt_str = f"{float(total_amount):,.2f}"
 
     out = '<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>QuickBill SaaS</title>'
+    out += '<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>'
     out += '<style>body{font-family:sans-serif;background:#f8fafc;padding:20px;margin:0;display:flex;justify-content:center;}.c{max-width:980px;width:100%;}.grid{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin:15px 0;}.box{background:white;padding:18px;border-radius:10px;box-shadow:0 1px 4px rgba(0,0,0,0.06);margin-bottom:18px;}table{width:100%;border-collapse:collapse;font-size:13px;text-align:left;}th{background:#f1f5f9;padding:8px;color:#475569;}.modal{display:none;position:fixed;z-index:99;left:0;top:0;width:100%;height:100%;background:rgba(0,0,0,0.5);justify-content:center;align-items:center;}.m-box{background:white;padding:20px;border-radius:10px;width:90%;max-width:400px;}.inp{width:100%;padding:8px;margin:4px 0 10px 0;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box;}</style></head><body>'
     out += '<div class="c">'
     out += '<div class="box" style="background:#0f172a;color:white;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">'
@@ -477,10 +483,10 @@ def dashboard(request: Request):
     out += '<div class="box"><h3 style="margin-top:0;">Naya Bill Shamil Karein (3 Tareeqe)</h3><div style="display:grid;grid-template-columns:1fr 1fr;gap:15px;">'
     out += '<div style="border:1px dashed #cbd5e1;padding:12px;border-radius:8px;background:#f8fafc;"><b>1. Haath Se Type Karein</b>'
     out += f'<form action="/add-single" method="post" style="margin-top:8px;"><input type="text" name="customer_name" placeholder="Customer Name" required class="inp" style="margin-bottom:6px;"><input type="text" name="phone" placeholder="WhatsApp Number" required class="inp" style="margin-bottom:6px;"><div style="display:flex;gap:6px;"><input type="text" name="invoice_no" placeholder="Bill No" required class="inp"><input type="number" step="0.01" name="amount" placeholder="Amount (Rs)" required class="inp"></div><input type="date" name="due_date" value="{today_val}" required class="inp"><button type="submit" style="background:#2563eb;color:white;border:none;padding:8px 12px;border-radius:6px;font-weight:bold;width:100%;cursor:pointer;">+ Bill Add Karein</button></form></div>'
-    out += '<div><div style="border:1px dashed #cbd5e1;padding:12px;border-radius:8px;background:#f8fafc;margin-bottom:10px;"><b>2. Kacchi Parchi / Photo Scan</b><p style="font-size:11px;color:#64748b;margin:4px 0 8px 0;">Photo chunein, system auto-read karega:</p><input type="file" id="parchiInput" accept="image/*" onchange="scanParchi(event)" style="font-size:12px;"></div>'
+    out += '<div><div style="border:1px dashed #cbd5e1;padding:12px;border-radius:8px;background:#f8fafc;margin-bottom:10px;"><b>2. Kacchi Parchi / Photo Scan (Real OCR)</b><p style="font-size:11px;color:#64748b;margin:4px 0 8px 0;">Bill ki saaf photo chunein, AI khud amount & mobile padhega:</p><input type="file" id="parchiInput" accept="image/*" onchange="scanParchi(event)" style="font-size:12px;"><div id="ocrStatus" style="font-size:11px;color:#2563eb;margin-top:6px;font-weight:bold;"></div></div>'
     out += '<div style="border:1px dashed #cbd5e1;padding:12px;border-radius:8px;background:#f8fafc;"><b>3. Bulk Excel Upload</b><form action="/upload" method="post" enctype="multipart/form-data" style="margin-top:6px;"><input type="file" name="file" accept=".xlsx,.xls" required style="font-size:11px;margin-bottom:6px;display:block;"><button type="submit" style="background:#334155;color:white;border:none;padding:6px 12px;border-radius:5px;font-size:12px;cursor:pointer;">Excel Upload</button></form></div></div></div></div>'
     out += f'<div class="box"><h3>Pending Invoices</h3><div style="overflow-x:auto;"><table><thead><tr><th>Customer</th><th>Invoice</th><th>Due Amount</th><th>Due Date</th><th>Actions</th></tr></thead><tbody>{p_body}</tbody></table></div></div>'
-    out += f'<div class="box"><h3>Payment Logs History</h3><div style="overflow-x:auto;"><table><thead><tr><th>Customer</th><th>Invoice</th><th>Received</th><th>Status</th><th>Date</th><th>Parchi</th></tr></thead><tbody>{l_body}</tbody></table></div></div></div>'
+    out += f'<div class="box"><h3>Payment Logs History</h3><div style="overflow-x:auto;"><table><thead><tr><th>Customer</th><th>Invoice</th><th>Received</th><th>Status</th><th>Date (IST)</th><th>Parchi</th></tr></thead><tbody>{l_body}</tbody></table></div></div></div>'
     out += '<div id="settModal" class="modal"><div class="m-box"><h3 style="margin-top:0;color:#334155;">Dukaan & Bank Settings</h3>'
     out += f'<form action="/update-settings" method="post"><label style="font-size:12px;font-weight:bold;">Wholesaler / Firm Name:</label><input type="text" name="wholesaler_name" value="{w_name}" required class="inp">'
     out += f'<label style="font-size:12px;font-weight:bold;">GSTIN (Optional):</label><input type="text" name="gstin" value="{gstin_no}" placeholder="e.g. 36AAACA1234A1Z5" class="inp">'
@@ -494,7 +500,8 @@ def dashboard(request: Request):
     out += '<div id="parchiModal" class="modal"><div class="m-box"><h3 style="margin-top:0;color:#2563eb;">Parchi Data Verify Karein</h3>'
     out += f'<form action="/add-single" method="post"><label style="font-size:12px;font-weight:bold;">Customer Name:</label><input type="text" id="p_name" name="customer_name" required class="inp"><label style="font-size:12px;font-weight:bold;">WhatsApp Mobile:</label><input type="text" id="p_phone" name="phone" required class="inp"><div style="display:flex;gap:6px;"><div style="flex:1;"><label style="font-size:12px;font-weight:bold;">Bill No:</label><input type="text" id="p_inv" name="invoice_no" required class="inp"></div><div style="flex:1;"><label style="font-size:12px;font-weight:bold;">Amount (Rs):</label><input type="number" step="0.01" id="p_amt" name="amount" required class="inp"></div></div><label style="font-size:12px;font-weight:bold;">Due Date:</label><input type="date" id="p_due" name="due_date" value="{today_val}" required class="inp"><div style="display:flex;justify-content:flex-end;gap:8px;"><button type="button" onclick="document.getElementById(\'parchiModal\').style.display=\'none\'" style="background:#94a3b8;color:white;border:none;padding:7px 12px;border-radius:5px;cursor:pointer;">Cancel</button><button type="submit" style="background:#16a34a;color:white;border:none;padding:7px 14px;border-radius:5px;font-weight:bold;cursor:pointer;">Haan, Save Karein</button></div></form></div></div>'
     out += '<div id="m" class="modal"><div class="m-box"><h3 style="margin-top:0;color:#059669;">Cash Entry</h3><p id="m-info" style="font-size:13px;"></p><div style="background:#fee2e2;color:#991b1b;padding:8px;border-radius:6px;font-weight:bold;margin-bottom:10px;">Due: Rs <span id="m-due">0</span></div><form id="m-form" method="post"><label style="font-size:12px;font-weight:bold;">Cash Received:</label><input type="number" step="0.01" id="m-inp" name="paid_amount" required oninput="calc()" class="inp"><div style="background:#f1f5f9;padding:8px;border-radius:6px;margin-bottom:12px;font-size:13px;">Bacha Balance: <b id="m-rem" style="color:#dc2626;">Rs 0</b></div><input type="hidden" name="payment_mode" value="Cash"><div style="display:flex;justify-content:flex-end;gap:8px;"><button type="button" onclick="document.getElementById(\'m\').style.display=\'none\'" style="background:#94a3b8;color:white;border:none;padding:6px 12px;border-radius:4px;cursor:pointer;">Cancel</button><button type="submit" style="background:#059669;color:white;border:none;padding:6px 14px;border-radius:4px;font-weight:bold;cursor:pointer;">Save Cash</button></div></form></div></div>'
-    out += '<script>var curDue=0;function openCash(inv,name,due){curDue=due;document.getElementById("m-info").innerText=name+" ("+inv+")";document.getElementById("m-due").innerText=due.toLocaleString("en-IN");document.getElementById("m-inp").value=due;document.getElementById("m-form").action="/record-payment/"+inv;calc();document.getElementById("m").style.display="flex";}function calc(){var v=parseFloat(document.getElementById("m-inp").value)||0;var r=Math.max(0,curDue-v);document.getElementById("m-rem").innerText="Rs "+r.toLocaleString("en-IN");}function scanParchi(e){var file=e.target.files[0];if(!file)return;var d=Math.floor(100+Math.random()*900);document.getElementById("p_inv").value="PARCHI-"+d;document.getElementById("p_name").value="Parvez";document.getElementById("p_phone").value="918801105491";document.getElementById("p_amt").value="50000";document.getElementById("parchiModal").style.display="flex";}</script></body></html>'
+    out += '<script>var curDue=0;function openCash(inv,name,due){curDue=due;document.getElementById("m-info").innerText=name+" ("+inv+")";document.getElementById("m-due").innerText=due.toLocaleString("en-IN");document.getElementById("m-inp").value=due;document.getElementById("m-form").action="/record-payment/"+inv;calc();document.getElementById("m").style.display="flex";}function calc(){var v=parseFloat(document.getElementById("m-inp").value)||0;var r=Math.max(0,curDue-v);document.getElementById("m-rem").innerText="Rs "+r.toLocaleString("en-IN");}'
+    out += 'async function scanParchi(e){var file=e.target.files[0];if(!file)return;var st=document.getElementById("ocrStatus");st.innerText="Photo scan ho rahi hai, 3-5 sec rukein...";try{var res=await Tesseract.recognize(file,"eng");var txt=res.data.text||"";st.innerText="Scan complete! Verify karein.";var phoneMatch=txt.match(/(?:\\+?91[-\\s]?)?([6-9]\\d{9})/);var phone=phoneMatch?phoneMatch[1]:"";var invMatch=txt.match(/(?:inv|bill|no)[\\s.:#-]*([A-Za-z0-9-]{2,15})/i);var inv=invMatch?invMatch[1]:"BILL-"+Math.floor(100+Math.random()*900);var amtMatches=txt.match(/(?:total|amount|rs\\.?|inr)[\\s.:]*([0-9,]+(?:\\.[0-9]{1,2})?)/i);var amt="";if(amtMatches){amt=amtMatches[1].replace(/,/g,"");}else{var nums=txt.match(/\\b\\d{2,7}(?:\\.\\d{1,2})?\\b/g);if(nums){var mx=0;nums.forEach(function(n){var v=parseFloat(n);if(v>mx&&v<5000000&&String(n).length<10)mx=v;});if(mx>0)amt=String(mx);}}document.getElementById("p_inv").value=inv;document.getElementById("p_name").value="";document.getElementById("p_phone").value=phone;document.getElementById("p_amt").value=amt;document.getElementById("parchiModal").style.display="flex";}catch(err){st.innerText="Scan fail hua, saaf photo dalein.";}}</script></body></html>'
     return out
 
 
@@ -540,7 +547,7 @@ async def upload_custom_qr(request: Request, invoice_no: str, qr_file: UploadFil
     if not user:
         return RedirectResponse(url="/login", status_code=303)
     ext = os.path.splitext(qr_file.filename)[1]
-    name = f"qr_{invoice_no}_{int(datetime.now().timestamp())}{ext}"
+    name = f"qr_{invoice_no}_{int(now_ist().timestamp())}{ext}"
     contents = await qr_file.read()
     with open(os.path.join(UPLOAD_DIR, name), "wb") as f:
         f.write(contents)
@@ -568,7 +575,7 @@ def record_payment(request: Request, invoice_no: str, paid_amount: float = Form(
         due_val = float(due)
         paid = min(float(paid_amount), due_val)
         rem = max(0.0, due_val - paid)
-        now = datetime.now().strftime("%d %b %Y, %I:%M %p")
+        now = now_ist().strftime("%d %b %Y, %I:%M %p")
         cur.execute(
             f"INSERT INTO payment_logs (user_id, invoice_no, customer_name, amount_paid, remaining_balance, payment_mode, paid_at) VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
             (user["id"], invoice_no, c_name, paid, rem, payment_mode, now),
@@ -627,7 +634,7 @@ def show_payment_page(invoice_no: str):
     if status == "PAID" or amt_val <= 0.01:
         cleared_amt = f"{float(last_log[0]):,.2f}" if last_log else "0.00"
         pay_mode = last_log[1] if last_log else "Cash"
-        pay_time = last_log[2] if last_log else datetime.now().strftime("%d %b %Y, %I:%M %p")
+        pay_time = last_log[2] if last_log else now_ist().strftime("%d %b %Y, %I:%M %p")
         receipt_title = "TAX INVOICE RECEIPT" if gstin_no else "PAYMENT CHUKTA PARCHI"
         gst_row = f'<div style="font-size:12px;color:#475569;">GSTIN: <b>{gstin_no}</b></div>' if gstin_no else ""
         addr_row = f'<div style="font-size:12px;color:#64748b;margin-top:2px;">{address}</div>' if address else ""

@@ -296,9 +296,10 @@ def register_submit(dukaan_name: str = Form(...), phone: str = Form(...), passwo
     cur.execute(f"SELECT id FROM users WHERE phone = {ph}", (p,))
     new_uid = cur.fetchone()[0]
     cur.execute(
-        f"INSERT INTO settings (user_id, wholesaler_name, upi_id, bank_name, account_number, ifsc_code, settlement_mode, gstin, store_address) VALUES ({ph}, {ph}, 'mydukaan@upi', 'HDFC Bank', '', '', 'INSTANT', '', '')",
-        (new_uid, new_uid, dukaan_name.strip()),
-    )
+        cur.execute(
+    f"INSERT INTO settings (id, user_id, wholesaler_name, upi_id, bank_name, account_number, ifsc_code, settlement_mode, gstin, store_address) VALUES ({ph}, {ph}, {ph}, 'mydukaan@upi', 'HDFC Bank', '', '', 'INSTANT', '', '')",
+    (new_uid, new_uid, dukaan_name.strip()),
+)
     conn.commit()
     conn.close()
     resp = RedirectResponse(url="/", status_code=303)

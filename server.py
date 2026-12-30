@@ -571,6 +571,10 @@ def dashboard(request: Request):
     l_body = l_rows if l_rows else '<tr><td colspan="6" style="padding:12px;text-align:center;color:#94a3b8;">Koi history nahi hai abhi.</td></tr>'
     total_amt_str = f"{float(total_amount):,.2f}"
 
+    wa_silver = "https://wa.me/" + ADMIN_PHONE + "?text=" + urllib.parse.quote(f"Namaste QuickBill Admin, mujhe SILVER Plan (Rs 299/month - 1 auto msg/day) lena hai. Dukaan: {w_name} ({user['phone']}).")
+    wa_gold = "https://wa.me/" + ADMIN_PHONE + "?text=" + urllib.parse.quote(f"Namaste QuickBill Admin, mujhe GOLD Plan (Rs 599/month - 2 auto msgs/day) lena hai. Dukaan: {w_name} ({user['phone']}).")
+    wa_diamond = "https://wa.me/" + ADMIN_PHONE + "?text=" + urllib.parse.quote(f"Namaste QuickBill Admin, mujhe DIAMOND Plan (Rs 999/month - 4 auto msgs/day) lena hai. Dukaan: {w_name} ({user['phone']}).")
+
     out = '<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>QuickBill SaaS</title>'
     out += '<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>'
     out += '<style>body{font-family:sans-serif;background:#f8fafc;padding:20px;margin:0;display:flex;justify-content:center;}.c{max-width:980px;width:100%;}.grid{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin:15px 0;}.box{background:white;padding:18px;border-radius:10px;box-shadow:0 1px 4px rgba(0,0,0,0.06);margin-bottom:18px;}table{width:100%;border-collapse:collapse;font-size:13px;text-align:left;}th{background:#f1f5f9;padding:8px;color:#475569;}.modal{display:none;position:fixed;z-index:99;left:0;top:0;width:100%;height:100%;background:rgba(0,0,0,0.5);justify-content:center;align-items:center;}.m-box{background:white;padding:20px;border-radius:10px;width:90%;max-width:400px;}.inp{width:100%;padding:8px;margin:4px 0 10px 0;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box;}</style></head><body>'
@@ -578,7 +582,7 @@ def dashboard(request: Request):
     out += expiry_banner
     out += '<div class="box" style="background:#0f172a;color:white;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">'
     out += f'<div><h2 style="margin:0;font-size:22px;color:#38bdf8;">QuickBill Cloud SaaS</h2><div style="font-size:12px;color:#94a3b8;margin-top:4px;">Dukaan: <b>{w_name}</b> ({user["phone"]}) | {sett_text} | {db_badge}</div></div>'
-    out += f'<div style="display:flex;gap:8px;flex-wrap:wrap;">{admin_btn}<button onclick="document.getElementById(\'settModal\').style.display=\'flex\'" style="background:#2563eb;color:white;border:none;padding:9px 14px;border-radius:6px;font-weight:bold;cursor:pointer;font-size:13px;">Settings</button><a href="/logout" style="background:#dc2626;color:white;text-decoration:none;padding:9px 14px;border-radius:6px;font-weight:bold;font-size:13px;">Logout</a></div></div>'
+    out += f'<div style="display:flex;gap:8px;flex-wrap:wrap;">{admin_btn}<button onclick="document.getElementById(\'planModal\').style.display=\'flex\'" style="background:#16a34a;color:white;border:none;padding:9px 14px;border-radius:6px;font-weight:bold;cursor:pointer;font-size:13px;">Upgrade Plan</button><button onclick="document.getElementById(\'settModal\').style.display=\'flex\'" style="background:#2563eb;color:white;border:none;padding:9px 14px;border-radius:6px;font-weight:bold;cursor:pointer;font-size:13px;">Settings</button><a href="/logout" style="background:#dc2626;color:white;text-decoration:none;padding:9px 14px;border-radius:6px;font-weight:bold;font-size:13px;">Logout</a></div></div>'
     out += f'<div class="grid"><div class="box"><small style="color:#64748b;font-weight:bold;">TOTAL PENDING UDHAAR</small><div style="font-size:24px;font-weight:bold;color:#dc2626;">Rs {total_amt_str}</div><small>{total_bills} active bills</small></div>'
     out += f'<div class="box"><small style="color:#64748b;font-weight:bold;">AAJ DUE</small><div style="font-size:24px;font-weight:bold;color:#2563eb;">{due_today}</div><small>Bills pending</small></div></div>'
     out += '<div class="box"><h3 style="margin-top:0;">Naya Bill Shamil Karein (3 Tareeqe)</h3><div style="display:grid;grid-template-columns:1fr 1fr;gap:15px;">'
@@ -588,14 +592,40 @@ def dashboard(request: Request):
     out += '<div style="border:1px dashed #cbd5e1;padding:12px;border-radius:8px;background:#f8fafc;"><b>3. Bulk Excel Upload</b><form action="/upload" method="post" enctype="multipart/form-data" style="margin-top:6px;"><input type="file" name="file" accept=".xlsx,.xls" required style="font-size:11px;margin-bottom:6px;display:block;"><button type="submit" style="background:#334155;color:white;border:none;padding:6px 12px;border-radius:5px;font-size:12px;cursor:pointer;">Excel Upload</button></form></div></div></div></div>'
     out += f'<div class="box"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;"><h3 style="margin:0;">Pending Invoices</h3><input type="text" id="billSearch" onkeyup="filterBills()" placeholder="Search naam, phone, bill no..." style="padding:7px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:13px;width:230px;"></div><div style="overflow-x:auto;"><table><thead><tr><th>Customer</th><th>Invoice</th><th>Due Amount</th><th>Due Date</th><th>Actions</th></tr></thead><tbody>{p_body}</tbody></table></div></div>'
     out += f'<div class="box"><h3>Payment Logs History</h3><div style="overflow-x:auto;"><table><thead><tr><th>Customer</th><th>Invoice</th><th>Received</th><th>Status</th><th>Date (IST)</th><th>Parchi</th></tr></thead><tbody>{l_body}</tbody></table></div></div></div>'
+    out += f'''<div id="planModal" class="modal"><div class="m-box" style="max-width:440px;">
+        <h3 style="margin-top:0;color:#0f172a;text-align:center;">QuickBill Auto-WhatsApp Plans</h3>
+        <p style="font-size:12px;color:#64748b;text-align:center;margin-top:-8px;">Current Plan: <b>{p_name}</b></p>
+        <div style="border:1px solid #cbd5e1;border-radius:8px;padding:12px;margin-bottom:10px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+                <div><b style="font-size:15px;">Silver Plan</b><br><small style="color:#475569;">1 auto WhatsApp msg/day</small></div>
+                <b style="color:#16a34a;font-size:16px;">Rs 299/mo</b>
+            </div>
+            <a href="{wa_silver}" target="_blank" style="display:block;text-align:center;background:#25D366;color:white;text-decoration:none;padding:7px;border-radius:6px;font-weight:bold;font-size:12px;margin-top:8px;">Select Silver (WhatsApp)</a>
+        </div>
+        <div style="border:2px solid #2563eb;border-radius:8px;padding:12px;margin-bottom:10px;background:#eff6ff;">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+                <div><b style="font-size:15px;color:#1d4ed8;">Gold Plan</b> <span style="background:#2563eb;color:white;font-size:10px;padding:2px 6px;border-radius:10px;">POPULAR</span><br><small style="color:#475569;">2 auto WhatsApp msgs/day</small></div>
+                <b style="color:#1d4ed8;font-size:16px;">Rs 599/mo</b>
+            </div>
+            <a href="{wa_gold}" target="_blank" style="display:block;text-align:center;background:#2563eb;color:white;text-decoration:none;padding:7px;border-radius:6px;font-weight:bold;font-size:12px;margin-top:8px;">Select Gold (WhatsApp)</a>
+        </div>
+        <div style="border:1px solid #cbd5e1;border-radius:8px;padding:12px;margin-bottom:12px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+                <div><b style="font-size:15px;">Diamond Plan</b><br><small style="color:#475569;">4 auto WhatsApp msgs/day</small></div>
+                <b style="color:#7c3aed;font-size:16px;">Rs 999/mo</b>
+            </div>
+            <a href="{wa_diamond}" target="_blank" style="display:block;text-align:center;background:#7c3aed;color:white;text-decoration:none;padding:7px;border-radius:6px;font-weight:bold;font-size:12px;margin-top:8px;">Select Diamond (WhatsApp)</a>
+        </div>
+        <button type="button" onclick="document.getElementById('planModal').style.display='none'" style="width:100%;background:#94a3b8;color:white;border:none;padding:8px;border-radius:6px;font-weight:bold;cursor:pointer;">Close</button>
+    </div></div>'''
     out += '<div id="settModal" class="modal"><div class="m-box"><h3 style="margin-top:0;color:#334155;">Dukaan & Bank Settings</h3>'
     out += f'<form action="/update-settings" method="post"><label style="font-size:12px;font-weight:bold;">Wholesaler / Firm Name:</label><input type="text" name="wholesaler_name" value="{w_name}" required class="inp">'
     out += f'<label style="font-size:12px;font-weight:bold;">GSTIN (Optional):</label><input type="text" name="gstin" value="{gstin_no}" placeholder="e.g. 36AAACA1234A1Z5" class="inp">'
     out += f'<label style="font-size:12px;font-weight:bold;">Dukaan Address (Optional):</label><input type="text" name="store_address" value="{address}" placeholder="e.g. Begum Bazaar, Hyderabad" class="inp">'
     out += f'<label style="font-size:12px;font-weight:bold;">Primary UPI ID:</label><input type="text" name="upi_id" value="{def_upi}" required class="inp">'
     out += f'<label style="font-size:12px;font-weight:bold;">Bank Name:</label><input type="text" name="bank_name" value="{b_name}" required class="inp">'
-    out += f'<label style="font-size:12px;font-weight:bold;">Bank Account Number:</label><input type="text" name="account_number" value="{acc_no}" class="inp">'
-    out += f'<label style="font-size:12px;font-weight:bold;">IFSC Code:</label><input type="text" name="ifsc_code" value="{ifsc}" class="inp">'
+    out += f'<label style="font-size:12px;font-weight:bold;">Bank Account Number (Optional):</label><input type="text" name="account_number" value="{acc_no}" class="inp">'
+    out += f'<label style="font-size:12px;font-weight:bold;">IFSC Code (Optional):</label><input type="text" name="ifsc_code" value="{ifsc}" class="inp">'
     out += f'<label style="font-size:12px;font-weight:bold;">Settlement Option:</label><select name="settlement_mode" class="inp"><option value="INSTANT" {sel_inst}>Direct Bank Account (Instant)</option><option value="EVENING" {sel_eve}>Shaam Ko Auto-Settlement (8:00 PM)</option></select>'
     out += '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;"><button type="button" onclick="document.getElementById(\'settModal\').style.display=\'none\'" style="background:#94a3b8;color:white;border:none;padding:7px 12px;border-radius:5px;cursor:pointer;">Cancel</button><button type="submit" style="background:#2563eb;color:white;border:none;padding:7px 14px;border-radius:5px;font-weight:bold;cursor:pointer;">Save Settings</button></div></form></div></div>'
     out += '<div id="parchiModal" class="modal"><div class="m-box"><h3 style="margin-top:0;color:#2563eb;">Parchi Data Verify Karein</h3>'

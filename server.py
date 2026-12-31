@@ -13,7 +13,7 @@ DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
 if DATABASE_URL:
     import psycopg2
 
-SECRET_KEY = os.environ.get("SECRET_KEY", "bakayapay_secret_2027_secure_key")
+SECRET_KEY = os.environ.get("SECRET_KEY", "quickbill_secret_2026_secure_key")
 ADMIN_PHONE = os.environ.get("ADMIN_PHONE", "918801105491")
 ADMIN_PASS = os.environ.get("ADMIN_PASS", "admin123")
 
@@ -273,7 +273,7 @@ def get_qr_image(filename: str):
 @app.get("/login", response_class=HTMLResponse)
 def login_page(error: str = ""):
     err_html = f'<div style="background:#fee2e2;color:#991b1b;padding:10px;border-radius:6px;font-size:13px;margin-bottom:12px;">{error}</div>' if error else ""
-    return f"""<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="theme-color" content="#0f172a"><link rel="manifest" href="/manifest.json"><title>BakayaPay - Login</title>
+    return f"""<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="theme-color" content="#0f172a"><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/icon.png"><title>BakayaPay - Login</title>
     <style>body{{font-family:sans-serif;background:#0f172a;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:15px;}}
     .card{{background:white;padding:28px;border-radius:12px;width:100%;max-width:380px;box-shadow:0 10px 25px rgba(0,0,0,0.3);}}
     .inp{{width:100%;padding:10px;margin:6px 0 14px 0;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box;font-size:14px;}}
@@ -321,7 +321,7 @@ def login_submit(phone: str = Form(...), password: str = Form(...)):
 @app.get("/register", response_class=HTMLResponse)
 def register_page(error: str = ""):
     err_html = f'<div style="background:#fee2e2;color:#991b1b;padding:10px;border-radius:6px;font-size:13px;margin-bottom:12px;">{error}</div>' if error else ""
-    return f"""<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="theme-color" content="#0f172a"><link rel="manifest" href="/manifest.json"><title>BakayaPay - Register Dukaan</title>
+    return f"""<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="theme-color" content="#0f172a"><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/icon.png"><title>BakayaPay - Register Dukaan</title>
     <style>body{{font-family:sans-serif;background:#0f172a;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:15px;}}
     .card{{background:white;padding:28px;border-radius:12px;width:100%;max-width:380px;box-shadow:0 10px 25px rgba(0,0,0,0.3);}}
     .inp{{width:100%;padding:10px;margin:6px 0 14px 0;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box;font-size:14px;}}
@@ -451,10 +451,12 @@ def admin_panel(request: Request):
             call_form = f'<b>{c_plan}</b> ({c_rem})'
 
         toggle_btn = ""
+        reset_form = ""
         if role != "ADMIN":
             btn_text = "Block" if is_active == 1 else "Unblock"
             btn_col = "#dc2626" if is_active == 1 else "#16a34a"
             toggle_btn = f'<form action="/admin/toggle-user/{uid}" method="post" style="display:inline;"><button type="submit" style="background:{btn_col};color:white;border:none;padding:5px 9px;border-radius:5px;font-size:11px;cursor:pointer;font-weight:bold;">{btn_text}</button></form>'
+            reset_form = f'<form action="/admin/reset-password/{uid}" method="post" style="display:flex;gap:3px;margin-top:5px;"><input type="text" name="new_password" placeholder="New pass" minlength="4" required style="width:68px;padding:3px;font-size:11px;border:1px solid #cbd5e1;border-radius:4px;"><button type="submit" style="background:#0ea5e9;color:white;border:none;padding:3px 6px;border-radius:4px;font-size:11px;cursor:pointer;font-weight:bold;">Reset</button></form>'
 
         rows_html += f"""<tr>
             <td style="padding:10px;border-bottom:1px solid #e2e8f0;"><b>{d_name}</b><br><small style="color:#64748b;">ID: {uid} ({phone})</small></td>
@@ -462,7 +464,7 @@ def admin_panel(request: Request):
             <td style="padding:10px;border-bottom:1px solid #e2e8f0;">{call_form}</td>
             <td style="padding:10px;border-bottom:1px solid #e2e8f0;font-weight:bold;">{bill_cnt}</td>
             <td style="padding:10px;border-bottom:1px solid #e2e8f0;">{status_badge}</td>
-            <td style="padding:10px;border-bottom:1px solid #e2e8f0;">{toggle_btn}</td>
+            <td style="padding:10px;border-bottom:1px solid #e2e8f0;">{toggle_btn}{reset_form}</td>
         </tr>"""
 
     return f"""<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="theme-color" content="#0f172a"><link rel="manifest" href="/manifest.json"><title>BakayaPay Admin Panel</title>
@@ -534,6 +536,25 @@ def toggle_user(uid: int, request: Request):
         new_val = 0 if row[0] == 1 else 1
         cur.execute(f"UPDATE users SET is_active = {ph} WHERE id = {ph}", (new_val, uid))
         conn.commit()
+    conn.close()
+    return RedirectResponse(url="/admin", status_code=303)
+
+
+@app.post("/admin/reset-password/{uid}")
+def reset_user_password(uid: int, request: Request, new_password: str = Form(...)):
+    user = get_current_user(request)
+    if not user or user["role"] != "ADMIN":
+        return RedirectResponse(url="/login", status_code=303)
+    if len(new_password.strip()) < 4:
+        return RedirectResponse(url="/admin", status_code=303)
+    conn = DB.get_conn()
+    cur = conn.cursor()
+    ph = DB.ph()
+    cur.execute(
+        f"UPDATE users SET password_hash = {ph} WHERE id = {ph}",
+        (hash_pw(new_password.strip()), uid),
+    )
+    conn.commit()
     conn.close()
     return RedirectResponse(url="/admin", status_code=303)
 
@@ -634,8 +655,6 @@ def dashboard(request: Request):
     call_badge_txt = f"Calls: {user['calls_remaining']}" if user["call_plan"] != "NONE" else "Calls: OFF"
     db_badge = f'<span style="background:#1e3a8a;color:#bfdbfe;padding:2px 8px;border-radius:12px;font-size:11px;font-weight:bold;">{plan_badge_txt}</span> <span style="background:#4c1d95;color:#e9d5ff;padding:2px 8px;border-radius:12px;font-size:11px;font-weight:bold;">{call_badge_txt}</span>'
     admin_btn = '<a href="/admin" style="background:#f59e0b;color:#0f172a;text-decoration:none;padding:9px 14px;border-radius:6px;font-weight:bold;font-size:13px;">Admin</a>' if user["role"] == "ADMIN" else ""
-    sel_inst = "selected" if sett_mode == "INSTANT" else ""
-    sel_eve = "selected" if sett_mode == "EVENING" else ""
     p_body = p_rows if p_rows else '<tr><td colspan="5" style="padding:12px;text-align:center;color:#94a3b8;">Sabhi clear hain!</td></tr>'
     l_body = l_rows if l_rows else '<tr><td colspan="6" style="padding:12px;text-align:center;color:#94a3b8;">Koi history nahi hai abhi.</td></tr>'
     total_amt_str = f"{float(total_amount):,.2f}"
